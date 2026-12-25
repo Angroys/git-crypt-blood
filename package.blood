@@ -1,0 +1,9 @@
+Package {
+    name: "gitcrypt"
+    version: "0.1.0"
+    entry: "gitcrypt.main"
+    caps: [.Env, .Fs, .Process, .Random, .Stdio]
+    ffi: Ffi {
+        symbols: ["CCCryptorCreateWithMode", "CCCryptorUpdate", "CCCryptorRelease"]
+    }
+}

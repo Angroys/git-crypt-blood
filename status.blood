@@ -1,0 +1,116 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Blood port of git-crypt, Copyright 2012-2015 Andrew Ayer.
+
+/// `status`: which files are encrypted, and `--fix`.
+namespace gitcrypt.commands
+
+const MISSING_DIFF: str = """
+
+Warning: one or more files has a git-crypt filter attribute but not a
+corresponding git-crypt diff attribute.  For proper 'git diff' operation
+you should fix the .gitattributes file to specify the correct diff attribute.
+Consult the git-crypt documentation for help.
+
+"""
+
+const COMMITTED_EARLY: str = """
+
+Warning: one or more files is marked for encryption via .gitattributes but
+was staged and/or committed before the .gitattributes file was in effect.
+Run 'git-crypt-blood status' with the '-f' option to stage an encrypted version.
+
+"""
+
+fn is_our_filter(filter: str) -> bool { filter == "git-crypt" || filter.starts_with("git-crypt-") }
+
+fn print(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out(std.bytes.of_str(text))? }
+
+fn print_file(before: str, name: std.path.OsPath, after: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let line = std.bytes.Bytes.new()
+    line.push_str(before)
+    line.push_bytes(name.view_of())
+    line.push_str(after)
+    line.push_byte('\n')
+    std.sys.Stdio.write_out(line)?
+}
+
+/// Stages the encrypted version of a file, and says whether that worked.
+fn fix_file(name: std.path.OsPath) -> bool needs { gitcrypt.Sys } fails { gitcrypt.Stop, std.sys.IoError } {
+    let shown = name.to_str_lossy()
+    if !exists(name) {
+        say("Error: $shown: cannot stage encrypted version because not present in working tree - please 'git rm' or 'git checkout' it")
+        return false
+    }
+    gitcrypt.git.touch(name)?
+    if !gitcrypt.git.add([name.clone()]) { fail gitcrypt.Stop.error("'git-add' failed") }
+    if !gitcrypt.git.staged_file_is_encrypted(name)? {
+        say("Error: $shown: still unencrypted even after staging")
+        return false
+    }
+    print_file("", name, ": staged encrypted version")?
+    true
+}
+
+pub fn status(args: [std.path.OsPath]) -> u8 needs { gitcrypt.Sys } fails { gitcrypt.Stop, std.sys.IoError } {
+    let p = gitcrypt.options.parse([
+        gitcrypt.options.Opt { short: "-r", long: "" },
+        gitcrypt.options.Opt { short: "-e", long: "" },
+        gitcrypt.options.Opt { short: "-u", long: "" },
+        gitcrypt.options.Opt { short: "-f", long: "--fix" },
+        gitcrypt.options.Opt { short: "-z", long: "" },
+    ], args)?
+    let (repo_only, encrypted_only, unencrypted_only, fix) = (p.has("-r"), p.has("-e"), p.has("-u"), p.has("--fix"))
+    let filtered = encrypted_only || unencrypted_only
+    let conflict = if repo_only && filtered { "Error: -e and -u options cannot be used with -r" }
+        else if repo_only && fix { "Error: -f option cannot be used with -r" }
+        else if repo_only && p.rest.len() > 0 { "Error: filenames cannot be specified when -r is used" }
+        else if encrypted_only && unencrypted_only { "Error: -e and -u options are mutually exclusive" }
+        else if fix && filtered { "Error: -e and -u options cannot be used with -f" }
+        else if p.has("-z") { "Sorry, machine-parseable output is not yet implemented" }
+        else { "" }
+    if conflict.len() > 0 {
+        say(conflict)
+        return 2
+    }
+    // git-crypt has nothing to report here yet.
+    if repo_only { return 0 }
+
+    let files = gitcrypt.git.list_files(true, p.rest)?
+    let found = gitcrypt.git.attributes(files)?
+    let missing_diff = false
+    let committed_early = false
+    let fixed: u64 = 0
+    let unfixed: u64 = 0
+    for i in 0..files.len() {
+        let name = files[i].name.clone()
+        let filter = found[i].filter.clone()
+        if !is_our_filter(filter) {
+            if !fix && !encrypted_only { print_file("not encrypted: ", name, "")? }
+            continue
+        }
+        let exposed = if files[i].object_id is .Some(id) { !gitcrypt.git.blob_is_encrypted(id)? } else { false }
+        if fix && exposed {
+            if fix_file(name)? { fixed += 1 } else { unfixed += 1 }
+        } else if !fix && !unencrypted_only {
+            let notes = ""
+            if found[i].diff != filter {
+                notes.push(" *** WARNING: diff=$filter attribute not set ***")
+                missing_diff = true
+            }
+            if exposed {
+                notes.push(" *** WARNING: staged/committed version is NOT ENCRYPTED! ***")
+                committed_early = true
+            }
+            print_file("    encrypted: ", name, notes)?
+        }
+    }
+
+    if missing_diff { print(MISSING_DIFF)? }
+    if committed_early { print(COMMITTED_EARLY)? }
+    if fixed > 0 {
+        print("Staged $fixed encrypted file${plural(fixed)}.\n")?
+        print("Warning: if these files were previously committed, unencrypted versions still exist in the repository's history.\n")?
+    }
+    if unfixed > 0 { print("Unable to stage $unfixed file${plural(unfixed)}.\n")? }
+    if missing_diff || committed_early || unfixed > 0 { 1 } else { 0 }
+}

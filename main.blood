@@ -1,0 +1,106 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Blood port of git-crypt, Copyright 2012-2015 Andrew Ayer.
+
+/// Transparent file encryption in git, compatible with git-crypt 0.8.0.
+namespace gitcrypt
+
+const VERSION: str = "git-crypt-blood 0.1.0 in Blood (compatible with git-crypt 0.8.0)"
+
+fn warn(text: str) needs { std.sys.Stdio } { std.sys.Stdio.write_err_bytes(text) ?? () }
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    let argv0 = std.text.from_utf8_lossy(std.sys.Env.arg0_bytes() ?? std.bytes.Bytes.new())
+    let args: Vec<std.path.OsPath> = []
+    while std.sys.Env.arg_bytes(args.len()) is .Some(arg) { args.push(std.path.OsPath.from_owned_bytes(move arg)) }
+    provide { crypto.CommonCrypto } {
+        try { run(argv0, args)? } catch {
+            Stop { text, .. } => {
+                warn("git-crypt-blood: $text\n")
+                1
+            }
+            e => {
+                warn("git-crypt-blood: I/O error: $e\n")
+                1
+            }
+        }
+    }
+}
+
+fn run(argv0: str, args: [std.path.OsPath]) -> u8 needs { Sys } fails { Stop, std.sys.IoError } {
+    let at: u64 = 0
+    if args.len > 0 && args[0].starts_with_bytes(b"-") {
+        let first = args[0].to_str_lossy()
+        if first == "--help" {
+            warn(help.usage(argv0))
+            return 0
+        }
+        if first == "--version" {
+            warn("$VERSION\n")
+            return 0
+        }
+        if first != "--" {
+            warn("$argv0: $first: Unknown option\n${help.usage(argv0)}")
+            return 2
+        }
+        at = 1
+    }
+    if at == args.len {
+        warn(help.usage(argv0))
+        return 2
+    }
+    let command = args[at].to_str_lossy()
+    try { dispatch(argv0, command, args[at + 1..])? } catch {
+        Stop { text, usage } if usage => {
+            warn("git-crypt-blood: $text\n")
+            commands.show_help(command)
+            2
+        }
+        _ => ?
+    }
+}
+
+fn dispatch(argv0: str, command: str, args: [std.path.OsPath]) -> u8
+    needs { Sys } fails { Stop, std.sys.IoError } {
+    match command {
+        "help" => print_help(argv0, args)?
+        "version" => {
+            std.sys.Stdio.write_out(std.bytes.of_str("$VERSION\n"))?
+            0
+        }
+        "init" => commands.init(args)?
+        "unlock" => commands.unlock(args)?
+        "lock" => commands.lock(args)?
+        "add-gpg-user" => commands.add_gpg_user(args)?
+        "export-key" => commands.export_key(args)?
+        "keygen" => commands.keygen(args)?
+        "migrate-key" => commands.migrate_key(args)?
+        "status" => commands.status(args)?
+        // Not implemented by git-crypt either.
+        "rm-gpg-user" | "ls-gpg-users" | "refresh" => {
+            warn("Error: $command is not yet implemented.\n")
+            1
+        }
+        // Plumbing, run by git.
+        "clean" => commands.clean(args)?
+        "smudge" => commands.smudge(args)?
+        "diff" => commands.diff(args)?
+        _ => {
+            warn("Error: '$command' is not a git-crypt-blood command. See 'git-crypt-blood help'.\n")
+            2
+        }
+    }
+}
+
+fn print_help(argv0: str, args: [std.path.OsPath]) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let text = help.usage(argv0)
+    if args.len > 0 {
+        let name = args[0].to_str_lossy()
+        let .Some(found) = help.command(name) else {
+            warn("Error: '$name' is not a git-crypt-blood command. See 'git-crypt-blood help'.\n")
+            return 1
+        }
+        text = found
+    }
+    std.sys.Stdio.write_out(std.bytes.of_str(text))?
+    0
+}

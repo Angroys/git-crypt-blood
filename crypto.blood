@@ -1,0 +1,114 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Blood port of git-crypt, Copyright 2012-2015 Andrew Ayer.
+
+/// The git-crypt file format.
+///
+/// An encrypted file is `"\0GITCRYPT\0"`, a 12 byte nonce, then the contents under AES-256-CTR.
+/// The nonce is the start of HMAC-SHA1(contents), so encryption is deterministic and the nonce
+/// doubles as an integrity check. The last 4 bytes of the counter block are a big-endian block
+/// number that starts at 0.
+namespace gitcrypt.crypto
+
+pub const MAGIC: [u8; 10] = b"\0GITCRYPT\0"
+pub const NONCE_LEN: u64 = 12
+pub const HEADER_LEN: u64 = 22
+pub const AES_KEY_LEN: u64 = 32
+pub const HMAC_KEY_LEN: u64 = 64
+
+/// git-crypt counts bytes in a 32-bit number and aborts when it wraps, so a file of 4 GiB or
+/// more can never be read back by it. Refuse such files up front.
+pub const MAX_FILE_LEN: u64 = 4_294_967_295
+
+/// The part of macOS's CommonCrypto we use. `std.crypto` has no public AES-CTR.
+pub extern service CommonCrypto {
+    fn create(
+        op: u32, mode: u32, algorithm: u32, padding: u32, @ptr iv: [u8], key: [u8],
+        @ptr tweak: Option<[u8]>, tweak_len: u64, rounds: i32, options: u32, mut cryptor: u64,
+    ) -> i32 = "CCCryptorCreateWithMode"
+    fn update(cryptor: u64, data: [u8], mut out: [u8], mut moved: u64) -> i32 = "CCCryptorUpdate"
+    fn release(cryptor: u64) -> i32 = "CCCryptorRelease"
+}
+
+// From CommonCrypto/CommonCryptor.h.
+const ENCRYPT: u32 = 0
+const MODE_CTR: u32 = 4
+const ALGORITHM_AES: u32 = 0
+const NO_PADDING: u32 = 0
+const CTR_BIG_ENDIAN: u32 = 2
+
+/// An AES-256-CTR stream. It encrypts and decrypts, in pieces of any size.
+pub linear struct Keystream { priv cryptor: u64 }
+
+/// A stream that starts at the 16 byte counter block `counter`.
+pub fn Keystream.new(key: [u8], counter: [u8]) -> Keystream needs { CommonCrypto } fails { gitcrypt.Stop }
+    requires key.len == 32 && counter.len == 16 {
+    let cryptor: u64 = 0
+    let status = CommonCrypto.create(
+        ENCRYPT, MODE_CTR, ALGORITHM_AES, NO_PADDING, counter, key, .None, 0, 0, CTR_BIG_ENDIAN, mut cryptor,
+    )
+    if status != 0 || cryptor == 0 { fail aes_failed() }
+    Keystream { cryptor }
+}
+
+/// The stream git-crypt uses for a file with this nonce: block numbers count from 0.
+pub fn Keystream.for_file(key: [u8], nonce: [u8]) -> Keystream needs { CommonCrypto } fails { gitcrypt.Stop }
+    requires key.len == 32 && nonce.len == 12 {
+    let counter: [u8; 16] = [0; 16]
+    for i in 0..NONCE_LEN { counter[i] = nonce[i] }
+    Keystream.new(key, counter)?
+}
+
+/// Writes `data` XORed with the next part of the stream to `out`.
+pub fn Keystream.apply(mut k: Keystream, data: [u8], mut out: [u8]) needs { CommonCrypto } fails { gitcrypt.Stop }
+    requires out.len == data.len {
+    if data.len == 0 { return }
+    let moved: u64 = 0
+    if CommonCrypto.update(k.cryptor, data, mut out, mut moved) != 0 || moved != data.len { fail aes_failed() }
+}
+
+/// Wipes and frees the key schedule.
+pub fn Keystream.close(move k: Keystream) needs { CommonCrypto } {
+    let Keystream { cryptor } = move k
+    let _ = CommonCrypto.release(cryptor)
+}
+
+fn aes_failed() -> gitcrypt.Stop { gitcrypt.Stop { text: "Crypto error: AES failed" } }
+
+/// HMAC-SHA1 of data that arrives in pieces. `std.crypto` only has it for data in one piece.
+pub struct Hmac {
+    priv inner: std.crypto.Sha1
+    priv outer: std.crypto.Sha1
+}
+
+/// `key` fills one SHA-1 block, as git-crypt's keys do.
+pub fn Hmac.new(key: [u8]) -> Hmac requires key.len == 64 {
+    let pad: [u8; 64] = [0; 64]
+    defer std.mem.volatile_zero(mut pad)
+    let h = Hmac { inner: std.crypto.Sha1.new(), outer: std.crypto.Sha1.new() }
+    for i in 0..HMAC_KEY_LEN { pad[i] = key[i] ^ 0x36 }
+    h.inner.update(pad)
+    for i in 0..HMAC_KEY_LEN { pad[i] = key[i] ^ 0x5c }
+    h.outer.update(pad)
+    h
+}
+
+pub fn Hmac.update(mut h: Hmac, data: [u8]) { h.inner.update(data) }
+
+/// The nonce for the data so far: the start of its HMAC.
+pub fn Hmac.finish(move h: Hmac) -> [u8; 12] {
+    let digest: [u8; 20] = [0; 20]
+    h.inner.finish_into_wipe(mut digest)
+    h.outer.update(digest)
+    h.outer.finish_into_wipe(mut digest)
+    let nonce: [u8; 12] = [0; 12]
+    for i in 0..NONCE_LEN { nonce[i] = digest[i] }
+    nonce
+}
+
+pub fn is_encrypted(data: [u8]) -> bool {
+    data.len >= HEADER_LEN && starts_with_magic(data)
+}
+
+pub fn starts_with_magic(data: [u8]) -> bool {
+    data.len >= MAGIC.len() && data[0..MAGIC.len()].eq(MAGIC)
+}

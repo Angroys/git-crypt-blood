@@ -1,0 +1,206 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Blood port of git-crypt, Copyright 2012-2015 Andrew Ayer.
+
+/// `clean`, `smudge` and `diff`, which git runs on file contents.
+///
+/// Contents pass through in small pieces. Each command needs two passes: `clean` because the
+/// nonce at the front depends on the whole file, the others so that a file is checked before any
+/// of it is written out.
+namespace gitcrypt.commands
+
+const KEY_FILE_FLAG: str = "--key-file"
+/// What `clean` keeps in memory before it uses a temporary file, the same as git-crypt.
+const CLEAN_MEMORY: u64 = 8_388_608
+/// The same for `smudge` and `diff`. git-crypt keeps nothing here, so this is smaller.
+const DECRYPT_MEMORY: u64 = 524_288
+
+struct Plumbing {
+    key: gitcrypt.key.KeyFile
+    rest: Vec<std.path.OsPath>
+}
+
+/// Parses the options of clean, smudge and diff. The latter takes a file name (`operands` = 1),
+/// and all accept the pre-0.4 form with a legacy key file in front. `.None` on a usage error.
+fn plumbing_key(args: [std.path.OsPath], operands: u64) -> Option<Plumbing>
+    needs { gitcrypt.Sys } fails { gitcrypt.Stop } {
+    let p = gitcrypt.options.parse(
+        [gitcrypt.options.key_name(), gitcrypt.options.Opt { short: "", long: KEY_FILE_FLAG, takes_value: true }],
+        args,
+    )?
+    let key_path = p.value(KEY_FILE_FLAG)
+    if p.rest.len() == operands + 1 && !p.has("--key-name") && key_path.is_none() {
+        let key = load_key(p.rest[0], true)?
+        return .Some(Plumbing { key, rest: p.rest.slice(1, p.rest.len()) })
+    }
+    if p.rest.len() != operands { return .None }
+    let key = match key_path {
+        .Some(path) => load_key(path, false)?
+        .None => load_internal_key(key_name_of(p)?)?
+    }
+    .Some(Plumbing { key, rest: p.rest.clone() })
+}
+
+/// Replaces `out` with the next `limit` bytes of an input. Fewer mean it ended. `next` appends
+/// what is there, at most as much as it is told, and answers 0 at the end.
+fn read_input(next: (mut std.bytes.Bytes, u64) -> u64 fails E, mut out: std.bytes.Bytes, limit: u64) fails E {
+    out.clear()
+    while out.len() < limit {
+        let want = limit - out.len()
+        if next(mut out, want)? == 0 { break }
+    }
+}
+
+/// Encrypts standard input to standard output.
+pub fn clean(args: [std.path.OsPath]) -> u8 needs { gitcrypt.Sys } fails { gitcrypt.Stop, std.sys.IoError } {
+    let .Some(p) = plumbing_key(args, 0)? else {
+        say("Usage: git-crypt-blood clean [--key-name=NAME] [--key-file=PATH]")
+        return 2
+    }
+    let .Some(key) = p.key.latest() else {
+        say("git-crypt-blood: error: key file is empty")
+        return 1
+    }
+    let spool = gitcrypt.spool.Spool.new(CLEAN_MEMORY)
+    defer spool.close()
+    let piece = std.bytes.Bytes.with_capacity(gitcrypt.spool.CHUNK)
+    defer piece.zeroize()
+    let hmac = gitcrypt.crypto.Hmac.new(key.hmac_key())
+    let len: u64 = 0
+    while true {
+        read_input({ mut into, max => std.sys.Stdio.read_in_max(mut into, max)? }, mut piece, gitcrypt.spool.CHUNK)?
+        if piece.is_empty() { break }
+        len += piece.len()
+        if len > gitcrypt.crypto.MAX_FILE_LEN {
+            say("git-crypt-blood: error: file too long to encrypt securely")
+            return 1
+        }
+        hmac.update(piece)
+        spool.add(piece)?
+    }
+    let nonce = hmac.finish()
+    std.sys.Stdio.write_out(gitcrypt.crypto.MAGIC)?
+    std.sys.Stdio.write_out(nonce)?
+    write_second_pass(mut spool, key, nonce, true)?
+    0
+}
+
+/// Writes the spooled contents encrypted, or decrypted. A temporary file that comes back changed
+/// is an error.
+fn write_second_pass(mut spool: gitcrypt.spool.Spool, key: gitcrypt.key.Entry, nonce: [u8], encrypting: bool)
+    needs { gitcrypt.Sys } fails { gitcrypt.Stop, std.sys.IoError }
+    requires nonce.len == 12 {
+    let stream = gitcrypt.crypto.Keystream.for_file(key.aes_key(), nonce)?
+    defer stream.close()
+    let piece = std.bytes.Bytes.with_capacity(gitcrypt.spool.CHUNK)
+    defer piece.zeroize()
+    let out = std.bytes.Bytes.zeroed(gitcrypt.spool.CHUNK)
+    defer out.zeroize()
+    let hmac = gitcrypt.crypto.Hmac.new(key.hmac_key())
+    while true {
+        spool.read(mut piece)?
+        let len = piece.len()
+        if len == 0 { break }
+        stream.apply(piece, mut out.slice_mut(0, len))?
+        if spool.has_spilled() { hmac.update(if encrypting { piece.view_of() } else { out.view_range(0, len) }) }
+        std.sys.Stdio.write_out(out.view_range(0, len))?
+    }
+    let again = hmac.finish()
+    if spool.has_spilled() && !again[..].eq(nonce) { fail gitcrypt.Stop.error("the temporary file was damaged") }
+}
+
+const NOT_ENCRYPTED: str = """
+git-crypt-blood: Warning: file not encrypted
+git-crypt-blood: Run 'git-crypt-blood status' to make sure all files are properly encrypted.
+git-crypt-blood: If 'git-crypt-blood status' reports no problems, then an older version of
+git-crypt-blood: this file may be unencrypted in the repository's history.  If this
+git-crypt-blood: file contains sensitive information, you can use 'git filter-branch'
+git-crypt-blood: to remove its old versions from the history.
+"""
+
+/// Decrypts standard input to standard output.
+pub fn smudge(args: [std.path.OsPath]) -> u8 needs { gitcrypt.Sys } fails { gitcrypt.Stop, std.sys.IoError } {
+    let .Some(p) = plumbing_key(args, 0)? else {
+        say("Usage: git-crypt-blood smudge [--key-name=NAME] [--key-file=PATH]")
+        return 2
+    }
+    decrypt_input({ mut into, max => std.sys.Stdio.read_in_max(mut into, max)? }, p.key, NOT_ENCRYPTED)?
+}
+
+/// Decrypts a file for `git diff`. One that is not encrypted is shown as it is.
+pub fn diff(args: [std.path.OsPath]) -> u8 needs { gitcrypt.Sys } fails { gitcrypt.Stop, std.sys.IoError } {
+    let .Some(p) = plumbing_key(args, 1)? else {
+        say("Usage: git-crypt-blood diff [--key-name=NAME] [--key-file=PATH] FILENAME")
+        return 2
+    }
+    let name = p.rest[0].to_str_lossy()
+    let file = try { std.sys.Fs.open_mode_os(p.rest[0], .Read, 0)? } catch { e => fail cannot_read(name, e) }
+    defer std.sys.close_quiet(move file)
+    decrypt_input({ mut into, max =>
+        try { std.sys.Fs.read_some_max(file, mut into, max)? } catch { e => fail cannot_read(name, e) }
+    }, p.key, "")?
+}
+
+fn cannot_read(name: str, e: std.sys.IoError) -> gitcrypt.Stop {
+    gitcrypt.Stop { text: "$name: unable to open for reading: ${e.kind}" }
+}
+
+/// Writes an input to standard output, decrypted if it is encrypted. If not, shows `warning`.
+fn decrypt_input(next: (mut std.bytes.Bytes, u64) -> u64 fails E, key_file: gitcrypt.key.KeyFile, warning: str) -> u8
+    needs { gitcrypt.Sys } fails { gitcrypt.Stop, std.sys.IoError, E } {
+    let start = std.bytes.Bytes.with_capacity(gitcrypt.crypto.HEADER_LEN)
+    read_input(next, mut start, gitcrypt.crypto.HEADER_LEN)?
+    if gitcrypt.crypto.is_encrypted(start) { return decrypt_to_stdout(next, key_file, start)? }
+    if warning.len() > 0 { say(warning) }
+    while !start.is_empty() {
+        std.sys.Stdio.write_out(start)?
+        read_input(next, mut start, gitcrypt.spool.CHUNK)?
+    }
+    0
+}
+
+/// Decrypts the rest of an input whose header has been read.
+fn decrypt_to_stdout(next: (mut std.bytes.Bytes, u64) -> u64 fails E, key_file: gitcrypt.key.KeyFile, header: [u8]) -> u8
+    needs { gitcrypt.Sys } fails { gitcrypt.Stop, std.sys.IoError, E }
+    requires header.len == 22 {
+    // The format does not record a key version; git-crypt always uses 0.
+    let .Some(key) = key_file.version(0) else {
+        say("git-crypt-blood: error: key version 0 not available - please unlock with the latest version of the key.")
+        return 1
+    }
+    let nonce = header[gitcrypt.crypto.MAGIC.len()..]
+    let spool = gitcrypt.spool.Spool.new(DECRYPT_MEMORY)
+    defer spool.close()
+    if !verify(next, mut spool, key, nonce)? {
+        say("git-crypt-blood: error: encrypted file has been tampered with!")
+        return 1
+    }
+    write_second_pass(mut spool, key, nonce, false)?
+    0
+}
+
+/// Spools the input, still encrypted, and says whether its contents match the nonce.
+fn verify(next: (mut std.bytes.Bytes, u64) -> u64 fails E, mut spool: gitcrypt.spool.Spool, key: gitcrypt.key.Entry, nonce: [u8]) -> bool
+    needs { gitcrypt.Sys } fails { gitcrypt.Stop, E }
+    requires nonce.len == 12 {
+    let stream = gitcrypt.crypto.Keystream.for_file(key.aes_key(), nonce)?
+    defer stream.close()
+    let sealed = std.bytes.Bytes.with_capacity(gitcrypt.spool.CHUNK)
+    let plain = std.bytes.Bytes.zeroed(gitcrypt.spool.CHUNK)
+    defer plain.zeroize()
+    let hmac = gitcrypt.crypto.Hmac.new(key.hmac_key())
+    let len: u64 = 0
+    while true {
+        read_input(next, mut sealed, gitcrypt.spool.CHUNK)?
+        let n = sealed.len()
+        if n == 0 { break }
+        len += n
+        if len > gitcrypt.crypto.MAX_FILE_LEN {
+            fail gitcrypt.Stop { text: "Crypto error: Too much data to decrypt securely" }
+        }
+        stream.apply(sealed, mut plain.slice_mut(0, n))?
+        hmac.update(plain.view_range(0, n))
+        spool.add(sealed)?
+    }
+    let digest = hmac.finish()
+    std.crypto.ct_eq_fixed(digest, nonce)
+}

@@ -1,0 +1,438 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Blood port of git-crypt, Copyright 2012-2015 Andrew Ayer.
+
+/// The commands, each returning the exit status.
+namespace gitcrypt.commands
+
+fn say(s: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(s) }
+
+/// Prints a command's help to standard error.
+pub fn show_help(command: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_err_bytes(gitcrypt.help.command(command) ?? "") ?? ()
+}
+
+fn path_of(s: str) -> std.path.OsPath { std.path.OsPath.from_str(s) }
+
+/// Follows symbolic links, unlike `Fs.exists`.
+fn exists(path: std.path.OsPath) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.stat_follow_os(path)).is_ok()
+}
+
+/// The checked value of `--key-name`.
+fn key_name_of(p: gitcrypt.options.Parsed) -> Option<str> fails { gitcrypt.Stop } {
+    let .Some(name) = p.value("--key-name") else { return .None }
+    if gitcrypt.key.name_problem(name.view_of()) is .Some(why) { fail gitcrypt.Stop.error(why) }
+    .Some(name.to_str_lossy())
+}
+
+fn internal_key_path(key_name: Option<str>) -> std.path.OsPath needs { gitcrypt.Sys } fails { gitcrypt.Stop } {
+    gitcrypt.git.internal_keys_path()?.join_str(key_name ?? "default")
+}
+
+fn read_key_file(path: std.path.OsPath) -> std.bytes.Bytes needs { gitcrypt.Sys } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(path, .Read, 0)?
+    defer std.sys.close_quiet(move fd)
+    gitcrypt.key.read_secret({ mut into => std.sys.Fs.read_some(fd, mut into)? })?
+}
+
+/// Reads a key from standard input for `-`, or else from a file.
+fn read_key_source(path: std.path.OsPath) -> std.bytes.Bytes needs { gitcrypt.Sys } fails { std.sys.IoError } {
+    if path.is_dash() { gitcrypt.key.read_secret({ mut into => std.sys.Stdio.read_in(mut into)? })? } else { read_key_file(path)? }
+}
+
+fn bad_repo_key(e: gitcrypt.key.Bad) -> gitcrypt.Stop {
+    gitcrypt.Stop { text: match e {
+        .Incompatible => "This repository contains an incompatible key file.  Please upgrade git-crypt-blood."
+        .Malformed => "This repository contains a malformed key file.  It may be corrupted."
+    } }
+}
+
+/// Parses a key and wipes the bytes it came from.
+fn parse_key(move data: std.bytes.Bytes, legacy: bool) -> gitcrypt.key.KeyFile fails { gitcrypt.key.Bad } {
+    defer data.zeroize()
+    if legacy { gitcrypt.key.parse_legacy(data)? } else { gitcrypt.key.parse(data)? }
+}
+
+fn load_key(path: std.path.OsPath, legacy: bool) -> gitcrypt.key.KeyFile needs { gitcrypt.Sys } fails { gitcrypt.Stop } {
+    let data = try { read_key_file(path)? } catch {
+        e => fail gitcrypt.Stop.error("Unable to open key file: ${path.to_str_lossy()}: ${e.kind}")
+    }
+    try { parse_key(move data, legacy)? } catch { e => fail bad_repo_key(e) }
+}
+
+fn load_internal_key(key_name: Option<str>) -> gitcrypt.key.KeyFile needs { gitcrypt.Sys } fails { gitcrypt.Stop } {
+    let path = internal_key_path(key_name)?
+    if !exists(path) {
+        fail gitcrypt.Stop.error("Unable to open key file - have you unlocked/initialized this repository yet?")
+    }
+    load_key(path, false)?
+}
+
+/// Writes the key, reporting any failure.
+fn store_key(k: gitcrypt.key.KeyFile, path: std.path.OsPath) -> bool needs { gitcrypt.Sys } {
+    try { k.store(path)?; true } catch {
+        e => { say("Error: ${path.to_str_lossy()}: unable to write key file: ${e.kind}"); false }
+    }
+}
+
+/// Makes the directory a file goes in.
+fn create_parent(path: std.path.OsPath) needs { gitcrypt.Sys } fails { gitcrypt.Stop } {
+    let .Some(dir) = path.parent() else { return }
+    let dir = std.text.from_utf8_lossy(dir)
+    try { std.sys.Fs.make_dir_all(dir)? } catch { e => fail gitcrypt.Stop.system("mkdir", dir, e) }
+}
+
+fn install_key(k: gitcrypt.key.KeyFile) -> bool needs { gitcrypt.Sys } fails { gitcrypt.Stop } {
+    let path = internal_key_path(k.name)?
+    create_parent(path)?
+    store_key(k, path)
+}
+
+pub fn init(args: [std.path.OsPath]) -> u8
+    needs { gitcrypt.Sys } fails { gitcrypt.Stop } {
+    let p = gitcrypt.options.parse([gitcrypt.options.key_name()], args)?
+    if !p.has("--key-name") && p.rest.len() == 1 {
+        say("Warning: 'init' with a key file is deprecated as of git-crypt 0.4.")
+        say("Please get in the habit of using 'git-crypt-blood unlock KEYFILE' instead.")
+        return unlock(p.rest)?
+    }
+    if p.rest.len() > 0 {
+        say("Error: git-crypt-blood init takes no arguments")
+        show_help("init")
+        return 2
+    }
+    let key_name = key_name_of(p)?
+    if exists(internal_key_path(key_name)?) {
+        say("Error: this repository has already been initialized with git-crypt.")
+        return 1
+    }
+    say("Generating key...")
+    if !install_key(gitcrypt.key.KeyFile.generate(key_name)?)? { return 1 }
+    gitcrypt.git.configure_filters(key_name)?
+    0
+}
+
+/// A key given to `unlock`, or `.None` once the problem has been reported.
+fn load_unlock_key(path: std.path.OsPath) -> Option<gitcrypt.key.KeyFile> needs { gitcrypt.Sys } {
+    let name = path.to_str_lossy()
+    try { .Some(parse_key(read_key_source(path)?, false)?) } catch {
+        std.sys.IoError { kind, .. } => {
+            say("Error: $name: unable to read key file: $kind")
+            .None
+        }
+        gitcrypt.key.Bad.Incompatible => {
+            say("Error: $name is in an incompatible format")
+            say("Please upgrade to a newer version of git-crypt-blood.")
+            .None
+        }
+        gitcrypt.key.Bad.Malformed => {
+            say("Error: $name: not a valid git-crypt key file")
+            say("If this key was created prior to git-crypt 0.4, you need to migrate it")
+            say("by running 'git-crypt-blood migrate-key /path/to/old_key /path/to/migrated_key'.")
+            .None
+        }
+    }
+}
+
+pub fn unlock(args: [std.path.OsPath]) -> u8 needs { gitcrypt.Sys } fails { gitcrypt.Stop } {
+    // Files are checked out again below, which would destroy local changes.
+    if !gitcrypt.git.work_tree_is_clean()? {
+        say("Error: Working directory not clean.")
+        say("Please commit your changes or 'git stash' them before running 'git-crypt-blood unlock'.")
+        return 1
+    }
+
+    let key_files: Vec<gitcrypt.key.KeyFile> = []
+    for path in args {
+        let .Some(k) = load_unlock_key(path) else { return 1 }
+        key_files.push(move k)
+    }
+    if args.len == 0 {
+        let keys_path = gitcrypt.git.repo_state_path()?.join_str("keys")
+        key_files = decrypt_repo_keys(gitcrypt.gpg.list_secret_keys()?, keys_path)?
+        if key_files.len() == 0 {
+            say("Error: no GPG secret key available to unlock this repository.")
+            say("To unlock with a shared symmetric key instead, specify the path to the symmetric key as an argument to 'git-crypt-blood unlock'.")
+            return 1
+        }
+    }
+
+    let files: Vec<std.path.OsPath> = []
+    for k in key_files {
+        if !install_key(k)? { return 1 }
+        gitcrypt.git.configure_filters(k.name)?
+        files.append_move(gitcrypt.git.encrypted_files(k.name)?)
+    }
+    if !gitcrypt.git.refresh(files)? {
+        say("Error: 'git checkout' failed")
+        say("git-crypt has been set up but existing encrypted files have not been decrypted")
+        return 1
+    }
+    0
+}
+
+pub fn lock(args: [std.path.OsPath]) -> u8 needs { gitcrypt.Sys } fails { gitcrypt.Stop } {
+    let p = gitcrypt.options.parse([
+        gitcrypt.options.key_name(),
+        gitcrypt.options.Opt { short: "-a", long: "--all" },
+        gitcrypt.options.Opt { short: "-f", long: "--force" },
+    ], args)?
+    if p.rest.len() > 0 {
+        say("Error: git-crypt-blood lock takes no arguments")
+        show_help("lock")
+        return 2
+    }
+    let all = p.has("--all")
+    if all && p.has("--key-name") {
+        say("Error: -k and --all options are mutually exclusive")
+        return 2
+    }
+    let key_name = key_name_of(p)?
+
+    // Always ask git, which also checks that this is a repository.
+    if !gitcrypt.git.work_tree_is_clean()? && !p.has("--force") {
+        say("Error: Working directory not clean.")
+        say("Please commit your changes or 'git stash' them before running 'git-crypt-blood lock'.")
+        say("Or, use 'git-crypt-blood lock --force' and possibly lose uncommitted changes.")
+        return 1
+    }
+
+    let files: Vec<std.path.OsPath> = []
+    if all {
+        for name in key_names_in(gitcrypt.git.internal_keys_path()?)? { files.append_move(lock_key(name)?) }
+    } else {
+        if !exists(internal_key_path(key_name)?) {
+            let with = if key_name is .Some(name) { " with key '$name'" } else { "" }
+            say("Error: this repository is already locked$with.")
+            return 1
+        }
+        files = lock_key(key_name)?
+    }
+    if !gitcrypt.git.refresh(files)? {
+        say("Error: 'git checkout' failed")
+        say("git-crypt has been locked up but existing decrypted files have not been encrypted")
+        return 1
+    }
+    0
+}
+
+/// Removes a key and its filters, and returns the files it covers.
+fn lock_key(key_name: Option<str>) -> Vec<std.path.OsPath> needs { gitcrypt.Sys } fails { gitcrypt.Stop } {
+    let path = internal_key_path(key_name)?
+    try { std.sys.Fs.remove_os(path)? } catch {
+        e => if e.kind != .NotFound { fail gitcrypt.Stop.system("unlink", path.to_str_lossy(), e) }
+    }
+    gitcrypt.git.deconfigure_filters(key_name)?
+    gitcrypt.git.encrypted_files(key_name)?
+}
+
+/// The keys named by a directory's entries, `.None` being the default key. Skips files such as
+/// .DS_Store, which are not keys.
+fn key_names_in(dir: std.path.OsPath) -> Vec<Option<str>> needs { gitcrypt.Sys } fails { gitcrypt.Stop } {
+    let entries = try { std.sys.Fs.list(dir.to_str_lossy())? } catch {
+        e => fail gitcrypt.Stop.system("opendir", dir.to_str_lossy(), e)
+    }
+    let names: Vec<Option<str>> = []
+    for entry in entries {
+        if entry.name == "default" { names.push(.None) }
+        else if gitcrypt.key.name_problem(std.bytes.of_str(entry.name)).is_none() { names.push(.Some(entry.name.clone())) }
+    }
+    names
+}
+
+/// `KEYS_PATH/KEY_NAME/VERSION/FINGERPRINT.gpg`
+fn gpg_key_path(keys_path: std.path.OsPath, key_name: Option<str>, version: u32, fingerprint: str) -> std.path.OsPath {
+    keys_path.join_str("${key_name ?? "default"}/$version/$fingerprint.gpg")
+}
+
+fn decrypt_repo_keys(secret_keys: Vec<str>, keys_path: std.path.OsPath) -> Vec<gitcrypt.key.KeyFile>
+    needs { gitcrypt.Sys } fails { gitcrypt.Stop } {
+    let found: Vec<gitcrypt.key.KeyFile> = []
+    if !exists(keys_path) { return found }
+    for name in key_names_in(keys_path)? {
+        if decrypt_repo_key(name, secret_keys, keys_path)? is .Some(k) { found.push(k) }
+    }
+    found
+}
+
+fn decrypt_repo_key(key_name: Option<str>, secret_keys: Vec<str>, keys_path: std.path.OsPath) -> Option<gitcrypt.key.KeyFile>
+    needs { gitcrypt.Sys } fails { gitcrypt.Stop } {
+    let refused = false
+    for fingerprint in secret_keys {
+        let path = gpg_key_path(keys_path, key_name, 0, fingerprint)
+        if !exists(path) { continue }
+        let .Some(data) = gitcrypt.gpg.decrypt_file(path)? else {
+            refused = true
+            continue
+        }
+        let k = try { parse_key(move data, false)? } catch { e => fail bad_repo_key(e) }
+        let missing = if k.version(0).is_none() { "version" } else if k.name != key_name { "name" } else { "" }
+        if missing.len() > 0 {
+            fail gitcrypt.Stop.error("GPG-encrypted keyfile is malformed because it does not contain expected key $missing")
+        }
+        k.keep_only(0)
+        return .Some(k)
+    }
+    if refused { fail gitcrypt.Stop.gpg("Failed to decrypt") }
+    .None
+}
+
+struct Collaborator {
+    fingerprint: str
+    trusted: bool
+}
+
+/// The one key a user ID names, or `.None` once the problem has been reported.
+fn find_collaborator(user: std.path.OsPath, trusted: bool) -> Option<Collaborator>
+    needs { gitcrypt.Sys } fails { gitcrypt.Stop } {
+    let keys = gitcrypt.gpg.lookup_key(user)?
+    let name = user.to_str_lossy()
+    if keys.len() == 0 {
+        say("Error: public key for '$name' not found in your GPG keyring")
+        return .None
+    }
+    if keys.len() > 1 {
+        say("Error: more than one public key matches '$name' - please be more specific")
+        return .None
+    }
+    // Naming a key by its full fingerprint is proof enough.
+    let full_fingerprint = user.starts_with_bytes(b"0x") && user.len() == 42
+    .Some(Collaborator { fingerprint: keys[0].clone(), trusted: trusted || full_fingerprint })
+}
+
+/// Keeps files in the state directory from being encrypted themselves.
+const STATE_GITATTRIBUTES: str = """
+# Do not edit this file.  To specify the files to encrypt, create your own
+# .gitattributes file in the directory where your files are.
+* !filter !diff
+*.gpg binary
+
+"""
+
+pub fn add_gpg_user(args: [std.path.OsPath]) -> u8 needs { gitcrypt.Sys } fails { gitcrypt.Stop } {
+    let p = gitcrypt.options.parse([
+        gitcrypt.options.key_name(),
+        gitcrypt.options.Opt { short: "-n", long: "--no-commit" },
+        gitcrypt.options.Opt { short: "", long: "--trusted" },
+    ], args)?
+    if p.rest.len() == 0 {
+        say("Error: no GPG user ID specified")
+        show_help("add-gpg-user")
+        return 2
+    }
+    let key_name = key_name_of(p)?
+    let people: Vec<Collaborator> = []
+    for user in p.rest {
+        let .Some(person) = find_collaborator(user, p.has("--trusted"))? else { return 1 }
+        people.push(move person)
+    }
+
+    let key_file = load_internal_key(key_name)?
+    let .Some(newest) = key_file.latest() else {
+        say("Error: key file is empty")
+        return 1
+    }
+    let version = newest.version
+    key_file.keep_only(version)
+    let state_path = gitcrypt.git.repo_state_path()?
+    let data = key_file.serialize()
+    defer data.zeroize()
+    let new_files: Vec<std.path.OsPath> = []
+    for person in people {
+        let path = gpg_key_path(state_path.join_str("keys"), key_name, version, person.fingerprint)
+        if exists(path) { continue }
+        create_parent(path)?
+        gitcrypt.gpg.encrypt_to_file(path, person.fingerprint, person.trusted, data)?
+        new_files.push(move path)
+    }
+
+    let gitattributes = state_path.join_str(".gitattributes")
+    if !exists(gitattributes) {
+        try { write_new_file(gitattributes, STATE_GITATTRIBUTES)? } catch {
+            e => {
+                say("Error: unable to write ${gitattributes.to_str_lossy()}: ${e.kind}")
+                return 1
+            }
+        }
+        new_files.push(move gitattributes)
+    }
+    if new_files.len() == 0 { return 0 }
+    if !gitcrypt.git.add(new_files) {
+        say("Error: 'git add' failed")
+        return 1
+    }
+    if p.has("--no-commit") { return 0 }
+
+    let message = "Add ${people.len()} git-crypt collaborator${plural(people.len())}\n\nNew collaborators:\n\n"
+    for person in people {
+        message.push("    ${person.fingerprint}\n        ${gitcrypt.gpg.user_id(person.fingerprint)?}\n")
+    }
+    if !gitcrypt.git.commit(message, new_files) {
+        say("Error: 'git commit' failed")
+        return 1
+    }
+    0
+}
+
+fn write_new_file(path: std.path.OsPath, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(path, .Truncate, 0o666)?
+    let wrote = try std.sys.Fs.write_all(fd, std.bytes.of_str(text))
+    std.sys.Fs.close(move fd)?
+    wrote?
+}
+
+pub fn plural(count: u64) -> str { if count == 1 { "" } else { "s" } }
+
+/// Writes a key to a file, or to standard output for `-`.
+fn write_key(k: gitcrypt.key.KeyFile, destination: std.path.OsPath) -> u8 needs { gitcrypt.Sys } fails { std.sys.IoError } {
+    if !destination.is_dash() { return if store_key(k, destination) { 0 } else { 1 } }
+    let data = k.serialize()
+    defer data.zeroize()
+    std.sys.Stdio.write_out(data)?
+    0
+}
+
+pub fn export_key(args: [std.path.OsPath]) -> u8 needs { gitcrypt.Sys } fails { gitcrypt.Stop, std.sys.IoError } {
+    let p = gitcrypt.options.parse([gitcrypt.options.key_name()], args)?
+    if p.rest.len() != 1 {
+        say("Error: no filename specified")
+        show_help("export-key")
+        return 2
+    }
+    write_key(load_internal_key(key_name_of(p)?)?, p.rest[0])?
+}
+
+pub fn keygen(args: [std.path.OsPath]) -> u8
+    needs { gitcrypt.Sys } fails { gitcrypt.Stop, std.sys.IoError } {
+    if args.len != 1 {
+        say("Error: no filename specified")
+        show_help("keygen")
+        return 2
+    }
+    if !args[0].is_dash() && exists(args[0]) {
+        say("${args[0].to_str_lossy()}: File already exists")
+        return 1
+    }
+    say("Generating key...")
+    write_key(gitcrypt.key.KeyFile.generate(.None)?, args[0])?
+}
+
+pub fn migrate_key(args: [std.path.OsPath]) -> u8 needs { gitcrypt.Sys } fails { std.sys.IoError } {
+    if args.len != 2 {
+        say("Error: filenames not specified")
+        show_help("migrate-key")
+        return 2
+    }
+    let name = args[0].to_str_lossy()
+    let k = try { parse_key(read_key_source(args[0])?, true)? } catch {
+        std.sys.IoError { kind, .. } => {
+            say("Error: $name: unable to open for reading: $kind")
+            return 1
+        }
+        gitcrypt.key.Bad.Malformed | gitcrypt.key.Bad.Incompatible => {
+            say("Error: $name: not a valid legacy git-crypt key file")
+            return 1
+        }
+    }
+    write_key(k, args[1])?
+}

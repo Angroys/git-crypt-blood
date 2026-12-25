@@ -1,0 +1,152 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace gitcrypt.crypto
+
+priv fn hex(s: str) -> Vec<u8> fails { std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    let _ = out.push_hex_decoded(s)?
+    out.into_vec()
+}
+
+/// `data` after an AES-256-CTR stream that starts at `counter`, fed in pieces of `step` bytes.
+priv fn ctr(key: [u8], counter: [u8], data: [u8], step: u64) -> Vec<u8> needs { CommonCrypto } fails { gitcrypt.Stop } {
+    let k = Keystream.new(key, counter)?
+    defer k.close()
+    let out = Vec.filled<u8>(data.len, 0)
+    let at: u64 = 0
+    while at < data.len {
+        let end = std.num.min(at + step, data.len)
+        let piece = Vec.filled<u8>(end - at, 0)
+        k.apply(data[at..end], mut piece)?
+        for i in at..end { out[i] = piece[i - at] }
+        at = end
+    }
+    out
+}
+
+/// AES-256 of one block: what CTR mode adds to zeros.
+priv fn aes(key: [u8], block: [u8]) -> Vec<u8> needs { CommonCrypto } fails { gitcrypt.Stop } {
+    ctr(key, block, Vec.filled<u8>(16, 0), 16)?
+}
+
+/// The counter block git-crypt uses for block `number`.
+priv fn counter_block(nonce: [u8], number: u32) -> [u8; 16] {
+    let counter: [u8; 16] = [0; 16]
+    for i in 0..12 { counter[i] = nonce[i] }
+    std.bytes.store_u32_be_slice(mut counter, 12, number)
+    counter
+}
+
+priv fn pattern(len: u64, step: u64, first: u64) -> Vec<u8> {
+    let v: Vec<u8> = []
+    for i in 0..len { v.push(((i * step + first) % 256).to_u8()) }
+    v
+}
+
+test "AES-256: FIPS 197 appendix C.3" {
+    provide { CommonCrypto } {
+        let key = hex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")?
+        assert aes(key, hex("00112233445566778899aabbccddeeff")?)?.eq(hex("8ea2b7ca516745bfeafc49904b496089")?)
+    }
+}
+
+test "AES-256: SP 800-38A F.1.5, all four blocks" {
+    provide { CommonCrypto } {
+        let key = hex("603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4")?
+        let plain = ["6bc1bee22e409f96e93d7e117393172a", "ae2d8a571e03ac9c9eb76fac45af8e51", "30c81c46a35ce411e5fbc1191a0a52ef", "f69f2445df4f9b17ad2b417be66c3710"]
+        let sealed = ["f3eed1bdb5d2a03c064b5a7e3db181f8", "591ccb10d410ed26dc5ba74a31362870", "b6ed21b99ca6f4f9f153e7b1beafed1d", "23304b7a39f9f3ff067d8d8f9e24ecc7"]
+        for i in 0..4 { assert aes(key, hex(plain[i])?)?.eq(hex(sealed[i])?) }
+    }
+}
+
+test "CTR-AES256: SP 800-38A F.5.5 and F.5.6, in pieces of any size" {
+    provide { CommonCrypto } {
+        let key = hex("603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4")?
+        let counter = hex("f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff")?
+        let plain = hex("6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e5130c81c46a35ce411e5fbc1191a0a52eff69f2445df4f9b17ad2b417be66c3710")?
+        let sealed = hex("601ec313775789a5b7a7f504bbf3d228f443e3ca4d62b59aca84e990cacaf5c52b0930daa23de94ce87017ba2d84988ddfc9c58db67aada613c2dd08457941a6")?
+        let steps: Vec<u64> = [1, 7, 15, 16, 17, 33, 64]
+        for step in steps {
+            assert ctr(key, counter, plain, step)?.eq(sealed)
+            assert ctr(key, counter, sealed, step)?.eq(plain)
+        }
+    }
+}
+
+test "HMAC-SHA1: RFC 2202 cases 1, 2, 3 and 6" {
+    let one = std.crypto.hmac_sha1(Vec.filled<u8>(20, 0x0b), std.bytes.of_str("Hi There"))
+    assert one[..].eq(hex("b617318655057264e28bc0b6fb378c8ef146be00")?)
+    let two = std.crypto.hmac_sha1(std.bytes.of_str("Jefe"), std.bytes.of_str("what do ya want for nothing?"))
+    assert two[..].eq(hex("effcdf6ae5eb2fa2d27416d5f184df9c259a7c79")?)
+    let three = std.crypto.hmac_sha1(Vec.filled<u8>(20, 0xaa), Vec.filled<u8>(50, 0xdd))
+    assert three[..].eq(hex("125d7342b9ac11cd91a39af48aa17b4f63f175d3")?)
+    let six = std.crypto.hmac_sha1(Vec.filled<u8>(80, 0xaa), std.bytes.of_str("Test Using Larger Than Block-Size Key - Hash Key First"))
+    assert six[..].eq(hex("aa4ae5e15272d00e95705637ce8a3b55ed402112")?)
+}
+
+test "HMAC-SHA1 in pieces equals HMAC-SHA1 in one" {
+    let key = pattern(64, 11, 5)
+    let data = pattern(200_003, 7, 1)
+    let steps: Vec<u64> = [1, 63, 64, 65, 65_536, 200_003]
+    for step in steps {
+        let h = Hmac.new(key)
+        let at: u64 = 0
+        while at < data.len() {
+            let end = std.num.min(at + step, data.len())
+            h.update(data[at..end])
+            at = end
+        }
+        let want = std.crypto.hmac_sha1(key, data)
+        let got = h.finish()
+        assert got[..].eq(want[..12])
+    }
+    let want = std.crypto.hmac_sha1(key, b"")
+    let got = Hmac.new(key).finish()
+    assert got[..].eq(want[..12])
+}
+
+test "the keystream equals one AES block per counter value" {
+    provide { CommonCrypto } {
+        let (key, nonce) = (pattern(32, 7, 3), pattern(12, 29, 200))
+        let sizes: Vec<u64> = [0, 1, 15, 16, 17, 31, 32, 33, 47, 48, 49, 255, 256, 257, 4096, 5001]
+        for n in sizes {
+            let k = Keystream.for_file(key, nonce)?
+            defer k.close()
+            let got = Vec.filled<u8>(n, 0)
+            k.apply(Vec.filled<u8>(n, 0), mut got)?
+            let want = std.bytes.Bytes.new()
+            let number: u32 = 0
+            while want.len() < n {
+                want.push_bytes(aes(key, counter_block(nonce, number))?)
+                number += 1
+            }
+            want.truncate(n)
+            assert want.view_of().eq(got)
+        }
+    }
+}
+
+/// Block 65536 is where the low half of the block number overflows.
+test "the block number carries, and agrees with the AES-GCM in std" {
+    provide { CommonCrypto } {
+        let (key, nonce) = (pattern(32, 7, 3), pattern(12, 29, 200))
+        let stream = ctr(key, counter_block(nonce, 0), Vec.filled<u8>(1_200_000, 0), 65_536)?
+        let numbers: Vec<u64> = [0, 1, 255, 256, 257, 4096, 65_535, 65_536, 65_537]
+        for n in numbers { assert stream[n * 16..n * 16 + 16].eq(aes(key, counter_block(nonce, n.to_u32()))?) }
+
+        // AES-GCM numbers its blocks from 2, so its output is our stream from byte 32.
+        let gcm = std.crypto.AesGcmKey.new(key)?
+        defer gcm.wipe()
+        let sealed = std.bytes.Bytes.new()
+        gcm.seal(nonce, b"", Vec.filled<u8>(1_100_000, 0), mut sealed)?
+        assert sealed.view_range(0, 1_100_000).eq(stream[32..1_100_032])
+    }
+}
+
+test "the largest block numbers a file can use" {
+    provide { CommonCrypto } {
+        let (key, nonce) = (pattern(32, 7, 3), pattern(12, 29, 200))
+        let last: u32 = 0x0fff_ffff
+        let two = ctr(key, counter_block(nonce, last - 1), Vec.filled<u8>(32, 0), 32)?
+        assert two[16..32].eq(aes(key, counter_block(nonce, last))?)
+    }
+}

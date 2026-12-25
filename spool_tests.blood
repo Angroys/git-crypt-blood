@@ -1,0 +1,72 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace gitcrypt.spool
+
+priv fn pattern(len: u64) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(len)
+    for i in 0..len { v.push((i % 251).to_u8()) }
+    v
+}
+
+/// Puts `data` in pieces of `step` bytes into a spool with room for `limit`, and reads it back.
+priv fn round_trip(data: [u8], step: u64, limit: u64) -> bool needs { gitcrypt.Sys } fails { gitcrypt.Stop } {
+    let s = Spool.new(limit)
+    defer s.close()
+    let at: u64 = 0
+    while at < data.len {
+        let end = std.num.min(at + step, data.len)
+        s.add(data[at..end])?
+        at = end
+    }
+    let back = std.bytes.Bytes.new()
+    let piece = std.bytes.Bytes.new()
+    while true {
+        s.read(mut piece)?
+        if piece.is_empty() { break }
+        assert piece.len() <= CHUNK
+        back.push_bytes(piece)
+    }
+    s.has_spilled() == (data.len > limit) && back.view_of().eq(data)
+}
+
+test "contents come back, whatever stays in memory" {
+    provide { std.sys.Host, gitcrypt.crypto.CommonCrypto } {
+        let data = pattern(200_000)
+        let limits: Vec<u64> = [0, 1, 65_535, 65_536, 65_537, 131_072, 199_999, 200_000, 200_001]
+        let steps: Vec<u64> = [997, 65_535, 65_536]
+        for limit in limits {
+            for step in steps { assert round_trip(data, step, limit)? }
+        }
+        assert round_trip(b"", 1, 0)?
+        assert round_trip(b"x", 1, 0)?
+    }
+}
+
+test "the temporary file is encrypted, private and has no name" {
+    provide { std.sys.Host, gitcrypt.crypto.CommonCrypto } {
+        let s = Spool.new(0)
+        defer s.close()
+        let data = Vec.filled<u8>(50_000, 'A')
+        s.add(data)?
+        let st = std.sys.Fs.stat_fd(s.spill[0].file)?
+        assert st.mode & 0o777 == 0o600
+        assert st.nlink == 0
+        let raw = std.bytes.Bytes.new()
+        assert std.sys.Fs.read_at(s.spill[0].file, 0, 60_000, mut raw)? == 50_000
+        let same: u64 = 0
+        for i in 0..50_000 { if raw.byte(i) == 'A' { same += 1 } }
+        // One byte in 256 matches by chance.
+        assert same < 400
+    }
+}
+
+test "a temporary file that ends early is an error" {
+    provide { std.sys.Host, gitcrypt.crypto.CommonCrypto } {
+        let s = Spool.new(0)
+        defer s.close()
+        s.add(pattern(1000))?
+        std.sys.Fs.truncate(s.spill[0].file, 999)?
+        let piece = std.bytes.Bytes.new()
+        assert (try s.read(mut piece)).is_err()
+        assert piece.is_empty()
+    }
+}
