@@ -1,6 +1,6 @@
 # git-crypt-blood
 
-Part of the MOR project. A [Blood](https://github.com/anomalyco/blood) port of [git-crypt](https://github.com/AGWA/git-crypt) 0.8.0: chosen files are encrypted when committed and decrypted when checked out. It uses the same keys, encrypted files, `.git-crypt` directory and git attributes, so a repository made with either tool opens with the other.
+Part of the Mac on Blood project. A [Blood](https://github.com/anomalyco/blood) port of [git-crypt](https://github.com/AGWA/git-crypt) 0.8.0: chosen files are encrypted when committed and decrypted when checked out. It uses the same keys, encrypted files, `.git-crypt` directory and git attributes, so a repository made with either tool opens with the other.
 
 **This program has had no security audit.** Blood is pre-alpha and its cryptography library is young. For real secrets use the original. Keep a backup of your keys.
 
