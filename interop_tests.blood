@@ -1,0 +1,608 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+/// Checks the built program against the original git-crypt, in both directions.
+///
+/// Build it first, then run from the package folder with `GIT_CRYPT_BLOOD` set to its path and
+/// `GIT_CRYPT_PEERS` to the path of the original git-crypt. `SKIP_INTEROP=1` leaves these tests out.
+namespace gitcrypt.interop
+
+const ALICE: str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+const BOB: str = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+const ATTRIBUTES: str = "secret* filter=git-crypt diff=git-crypt\n*.team filter=git-crypt-team diff=git-crypt-team\n"
+
+/// Two programs: `a` makes something and `b` has to cope with it.
+priv struct Pair {
+    /// Tells its scratch folder apart.
+    name: str = ""
+    a: str
+    b: str
+}
+
+priv fn pairs() -> Vec<Pair> needs { std.sys.Env } {
+    let out: Vec<Pair> = []
+    if std.sys.Env.var("SKIP_INTEROP").is_some() { return out }
+    let ours = std.sys.Env.var("GIT_CRYPT_BLOOD") ?? ""
+    let peers = std.sys.Env.var("GIT_CRYPT_PEERS") ?? ""
+    assert ours.len() > 0
+    assert peers.len() > 0
+    for peer in peers.split(":") {
+        out.push(Pair { name: "${out.len()}", a: ours.clone(), b: peer.clone() })
+        out.push(Pair { name: "${out.len()}", a: peer.clone(), b: ours.clone() })
+    }
+    out
+}
+
+/// A scratch folder with a git repository in it, cut off from the user's settings.
+priv struct Box {
+    dir: str
+    repo: str
+    env: Vec<str>
+}
+
+priv fn Box.new(parent: std.r#test.TempDir, name: str) -> Box needs { gitcrypt.Sys } fails { std.sys.IoError } {
+    let dir = parent.join(name)?
+    let repo = "$dir/repo"
+    std.sys.Fs.make_dir_all(repo)?
+    std.sys.Fs.make_dir_all("$dir/tmp")?
+    let env: Vec<str> = [
+        "PATH=${std.sys.Env.var("PATH") ?? ""}", "HOME=$dir", "GNUPGHOME=$dir/gnupg", "TMPDIR=$dir/tmp", "GIT_CONFIG_GLOBAL=/dev/null",
+        "GIT_CONFIG_NOSYSTEM=1", "GIT_AUTHOR_NAME=Test", "GIT_AUTHOR_EMAIL=test@example.com",
+        "GIT_COMMITTER_NAME=Test", "GIT_COMMITTER_EMAIL=test@example.com",
+    ]
+    let s = Box { dir, repo, env }
+    let _ = s.git(["init", "-q"])?
+    s
+}
+
+priv struct Ran {
+    code: u8
+    out: Vec<u8>
+    err: str
+}
+
+priv fn Box.run_in(s: Box, cwd: str, program: str, args: [str], input: [u8]) -> Ran
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    let c = std.sys.command(program)
+    for a in args { c.args.push(a.clone()) }
+    c.cwd = cwd.clone()
+    c.env = .Some(s.env.clone())
+    let child = std.sys.spawn_io(c, std.sys.SpawnOptions.piped())?
+    // A program may stop without reading everything.
+    child.write_all(input) ?? ()
+    child.close_stdin()
+    let out = std.bytes.Bytes.new()
+    while (child.read_stdout_some(mut out) ?? 0) > 0 {}
+    let end = child.close()?
+    Ran { code: match end.status { .Code(code) => code, _ => 255 }, out: out.into_vec(), err: end.stderr }
+}
+
+priv fn Box.try_run(s: Box, program: str, args: [str], input: [u8]) -> Ran
+    needs { std.sys.Process } fails { std.sys.IoError } { s.run_in(s.repo, program, args, input)? }
+
+priv fn Box.pipe(s: Box, program: str, args: [str], input: [u8]) -> Vec<u8>
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    let ran = s.try_run(program, args, input)?
+    if ran.code != 0 { fail std.sys.io(.Invalid, "$program ${args[0]}: ${ran.code}: ${ran.err}") }
+    move ran.out
+}
+
+priv fn Box.run(s: Box, program: str, args: [str]) -> Vec<u8>
+    needs { std.sys.Process } fails { std.sys.IoError } { s.pipe(program, args, b"")? }
+
+priv fn Box.git(s: Box, args: [str]) -> Vec<u8> needs { std.sys.Process } fails { std.sys.IoError } {
+    s.run("git", args)?
+}
+
+priv fn Box.git_text(s: Box, args: [str]) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    std.text.from_utf8_lossy(s.git(args)?)
+}
+
+priv fn Box.write(s: Box, name: str, data: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write("${s.repo}/$name", data)?
+}
+
+priv fn Box.write_text(s: Box, name: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    s.write(name, std.bytes.of_str(text))?
+}
+
+priv fn Box.read(s: Box, name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read("${s.repo}/$name")?
+}
+
+priv fn Box.holds(s: Box, name: str, text: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    s.read(name)?.eq(std.bytes.of_str(text))
+}
+
+priv fn Box.is_sealed(s: Box, name: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    gitcrypt.crypto.starts_with_magic(s.read(name)?)
+}
+
+priv fn Box.commit(s: Box) needs { std.sys.Process } fails { std.sys.IoError } {
+    let _ = s.git(["add", "-A"])?
+    let _ = s.git(["commit", "-q", "-m", "test"])?
+}
+
+priv fn Box.blob(s: Box, name: str) -> Vec<u8> needs { std.sys.Process } fails { std.sys.IoError } {
+    s.git(["cat-file", "blob", "HEAD:$name"])?
+}
+
+/// Repeatable filler that neither git nor the cipher can treat specially.
+priv fn noise(len: u64) -> Vec<u8> {
+    let x: u64 = 0x9e3779b97f4a7c15
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for _ in 0..len {
+        x = x ^ (x << 13)
+        x = x ^ (x >> 7)
+        x = x ^ (x << 17)
+        out.push(((x >> 32) & 255).to_u8())
+    }
+    out
+}
+
+priv fn mode(path: str) -> u16 needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.stat(path)?.mode & 0o777 }
+
+@timeout(ms: 600000)
+test "blobs are identical" {
+    provide { std.sys.Host, gitcrypt.crypto.CommonCrypto } {
+        let dir = std.r#test.TempDir.with_prefix("gitcrypt blobs")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        for p in pairs() {
+            let s = Box.new(dir, p.name)?
+            let key = "${s.dir}/key"
+            let _ = s.run(p.a, ["keygen", key.clone()])?
+            assert mode(key)? == 0o600
+            let key_arg = "--key-file=$key"
+            // Around the block size, the original's 1 KiB buffer, our 64 KiB pieces, the 512 KiB that
+            // our smudge keeps in memory, and the 8 MiB that clean keeps in both programs.
+            let sizes: Vec<u64> = [
+                0, 1, 11, 12, 15, 16, 17, 31, 32, 33, 1023, 1024, 1025, 4096, 65_514, 65_535, 65_536, 65_537,
+                131_072, 524_287, 524_288, 524_289, 589_824, 589_825, 1_000_003, 1_048_575,
+                1_048_576, 1_048_577, 1_114_112, 1_114_113, 8_388_607,
+                8_388_608, 8_388_609, 8_454_144, 8_454_145, 9_437_189, 20_000_003,
+            ]
+            for len in sizes {
+                let plain = noise(len)
+                let sealed = s.pipe(p.a, ["clean", key_arg.clone()], plain)?
+                assert sealed.len() == len + 22
+                assert s.pipe(p.b, ["clean", key_arg.clone()], plain)?.eq(sealed)
+                assert s.pipe(p.b, ["smudge", key_arg.clone()], sealed)?.eq(plain)
+                s.write("sealed", sealed)?
+                assert s.run(p.b, ["diff", key_arg.clone(), "sealed"])?.eq(plain)
+            }
+            assert std.sys.Fs.list("${s.dir}/tmp")?.len() == 0
+        }
+    }
+}
+
+@timeout(ms: 600000)
+test "a repository moves between tools" {
+    provide { std.sys.Host, gitcrypt.crypto.CommonCrypto } {
+        let dir = std.r#test.TempDir.with_prefix("gitcrypt move")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let odd = "sub/secret [x] *é\t\"q\".txt"
+        for p in pairs() {
+            let (a, b) = (p.a.clone(), p.b.clone())
+            let s = Box.new(dir, p.name)?
+            let big = noise(10_000_000)
+            let _ = s.run(a, ["init"])?
+            s.write_text(".gitattributes", ATTRIBUTES)?
+            s.write_text("secret.txt", "attack at dawn\n")?
+            s.write("secret.empty", [])?
+            s.write("secret.big", big)?
+            std.sys.Fs.make_dir_all("${s.repo}/sub")?
+            s.write_text(odd, "odd name\n")?
+            s.write_text("public.txt", "hello\n")?
+            std.sys.Fs.symlink("public.txt", "${s.repo}/secret.link")?
+            s.commit()?
+            assert gitcrypt.crypto.starts_with_magic(s.blob("secret.txt")?)
+            assert !gitcrypt.crypto.starts_with_magic(s.blob("public.txt")?)
+
+            let (key, key2) = ("${s.dir}/key", "${s.dir}/key2")
+            let _ = s.run(a, ["export-key", key.clone()])?
+            let _ = s.run(b, ["export-key", key2.clone()])?
+            assert std.sys.Fs.read(key)?.eq(std.sys.Fs.read(key2)?)
+            assert std.sys.Fs.read(key)?.eq(s.run(b, ["export-key", "-"])?)
+            assert mode(key)? == 0o600
+            assert mode(key2)? == 0o600
+            let installed = "${s.repo}/.git/git-crypt/keys/default"
+            assert mode(installed)? == 0o600
+
+            let turns = [Pair { a: b.clone(), b: a.clone() }, Pair { a: a.clone(), b: b.clone() }, Pair { a: b.clone(), b: b.clone() }]
+            for turn in turns {
+                let _ = s.run(turn.a, ["lock"])?
+                assert !std.sys.Fs.exists(installed)?
+                assert s.is_sealed("secret.txt")?
+                assert s.is_sealed("secret.big")?
+                assert s.is_sealed(odd)?
+                assert s.holds("public.txt", "hello\n")?
+                assert !s.git_text(["config", "--list"])?.contains("git-crypt")
+
+                let _ = s.run(turn.b, ["unlock", key.clone()])?
+                assert s.holds("secret.txt", "attack at dawn\n")?
+                assert s.holds("secret.empty", "")?
+                assert s.read("secret.big")?.eq(big)
+                assert s.holds(odd, "odd name\n")?
+                assert s.git_text(["config", "filter.git-crypt.clean"])? == "\"${turn.b}\" clean\n"
+                assert s.git_text(["config", "diff.git-crypt.textconv"])? == "\"${turn.b}\" diff\n"
+                assert s.git_text(["status", "--porcelain"])? == ""
+            }
+
+            // git diff goes through textconv.
+            s.write_text("secret.txt", "attack at noon\n")?
+            assert s.git_text(["diff"])?.contains("-attack at dawn\n+attack at noon")
+
+            // Uncommitted work is only overwritten when forced.
+            assert s.try_run(b, ["lock"], b"")?.code == 1
+            assert s.holds("secret.txt", "attack at noon\n")?
+            let _ = s.run(b, ["lock", "--force"])?
+            assert s.is_sealed("secret.txt")?
+            assert s.try_run(b, ["lock"], b"")?.code == 1
+        }
+    }
+}
+
+@timeout(ms: 300000)
+test "works from a subdirectory" {
+    provide { std.sys.Host, gitcrypt.crypto.CommonCrypto } {
+        let dir = std.r#test.TempDir.with_prefix("gitcrypt sub")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        for p in pairs() {
+            let s = Box.new(dir, p.name)?
+            let _ = s.run(p.a, ["init"])?
+            let below = "${s.repo}/deep/er"
+            std.sys.Fs.make_dir_all(below)?
+            s.write_text(".gitattributes", ATTRIBUTES)?
+            s.write_text("secret.txt", "top")?
+            s.write_text("deep/er/secret.txt", "below")?
+            s.commit()?
+            let key = "${s.dir}/key"
+            let _ = s.run(p.a, ["export-key", key.clone()])?
+            let (x, y) = (s.run_in(below, p.a, ["status"], b"")?, s.run_in(below, p.b, ["status"], b"")?)
+            assert x.code == 0 && y.code == 0
+            assert x.out.eq(y.out)
+            assert s.run_in(below, p.b, ["lock"], b"")?.code == 0
+            assert s.is_sealed("secret.txt")?
+            assert s.is_sealed("deep/er/secret.txt")?
+            assert s.run_in(below, p.b, ["unlock", key.clone()], b"")?.code == 0
+            assert s.holds("secret.txt", "top")?
+            assert s.holds("deep/er/secret.txt", "below")?
+        }
+    }
+}
+
+@timeout(ms: 300000)
+test "named keys" {
+    provide { std.sys.Host, gitcrypt.crypto.CommonCrypto } {
+        let dir = std.r#test.TempDir.with_prefix("gitcrypt named")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        for p in pairs() {
+            let b = p.b.clone()
+            let s = Box.new(dir, p.name)?
+            let _ = s.run(p.a, ["init"])?
+            let _ = s.run(p.a, ["init", "-k", "team"])?
+            s.write_text(".gitattributes", ATTRIBUTES)?
+            s.write_text("secret.txt", "default key")?
+            s.write_text("plan.team", "team key")?
+            s.commit()?
+            let (key, team) = ("${s.dir}/key", "${s.dir}/team")
+            let _ = s.run(b, ["export-key", key.clone()])?
+            let _ = s.run(b, ["export-key", "--key-name=team", team.clone()])?
+
+            let _ = s.run(b, ["lock", "-k", "team"])?
+            assert s.is_sealed("plan.team")?
+            assert s.holds("secret.txt", "default key")?
+            let _ = s.run(b, ["unlock", team.clone()])?
+            assert s.holds("plan.team", "team key")?
+            assert s.git_text(["config", "filter.git-crypt-team.smudge"])? == "\"$b\" smudge --key-name=team\n"
+
+            let _ = s.run(b, ["lock", "--all"])?
+            assert s.is_sealed("plan.team")?
+            assert s.is_sealed("secret.txt")?
+            let _ = s.run(b, ["unlock", key.clone(), team.clone()])?
+            assert s.holds("plan.team", "team key")?
+            assert s.holds("secret.txt", "default key")?
+
+            let bad: Vec<str> = ["default", "a/b", ""]
+            for name in bad { assert s.try_run(b, ["init", "-k", name.clone()], b"")?.code == 1 }
+        }
+    }
+}
+
+@timeout(ms: 300000)
+test "wrong keys and tampering are rejected" {
+    provide { std.sys.Host, gitcrypt.crypto.CommonCrypto } {
+        let dir = std.r#test.TempDir.with_prefix("gitcrypt tamper")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        for p in pairs() {
+            let b = p.b.clone()
+            let s = Box.new(dir, p.name)?
+            let (key, wrong) = ("${s.dir}/key", "${s.dir}/wrong")
+            let _ = s.run(p.a, ["keygen", key.clone()])?
+            let _ = s.run(p.a, ["keygen", wrong.clone()])?
+            let sealed = s.pipe(p.a, ["clean", "--key-file=$key"], noise(5000))?
+            // A flipped bit in the nonce, the first byte and the last byte; one byte less or more.
+            let damaged: Vec<Vec<u8>> = []
+            let places: Vec<u64> = [10, 21, 22, sealed.len() - 1]
+            for at in places {
+                let bad = sealed.clone()
+                bad[at] = bad[at] ^ 1
+                damaged.push(move bad)
+            }
+            damaged.push(sealed.slice(0, sealed.len() - 1))
+            let longer = sealed.clone()
+            longer.push('x')
+            damaged.push(move longer)
+            for bad in damaged {
+                let ran = s.try_run(b, ["smudge", "--key-file=$key"], bad)?
+                assert ran.code == 1
+                assert ran.err.contains("tampered")
+                if b == (std.sys.Env.var("GIT_CRYPT_BLOOD") ?? "") { assert ran.out.len() == 0 }
+            }
+            let ran = s.try_run(b, ["smudge", "--key-file=$wrong"], sealed)?
+            assert ran.code == 1
+            assert ran.err.contains("tampered")
+
+            // Unencrypted input passes through, with a warning.
+            let plains: Vec<Vec<u8>> = [[], [1, 2, 3], noise(5000), noise(200_000)]
+            for plain in plains {
+                let ran = s.try_run(b, ["smudge", "--key-file=$key"], plain)?
+                assert ran.code == 0
+                assert ran.out.eq(plain)
+                assert ran.err.len() > 0
+            }
+
+            // In a repository, a wrong key must not produce garbage files.
+            let _ = s.run(p.a, ["init"])?
+            s.write_text(".gitattributes", ATTRIBUTES)?
+            s.write_text("secret.txt", "attack at dawn\n")?
+            s.commit()?
+            let _ = s.run(p.a, ["lock"])?
+            let locked = s.read("secret.txt")?
+            assert s.try_run(b, ["unlock", wrong.clone()], b"")?.code == 1
+            // git removes the file it could not write; the commit is untouched.
+            assert !std.sys.Fs.exists("${s.repo}/secret.txt")?
+            assert s.blob("secret.txt")?.eq(locked)
+
+            std.sys.write_text(wrong, "not a key")?
+            assert s.try_run(b, ["unlock", wrong.clone()], b"")?.code == 1
+        }
+    }
+}
+
+/// The settings of `s` with another folder for temporary files.
+priv fn Box.with_tmp(s: Box, tmp: str) -> Box {
+    let other = Box { dir: s.dir.clone(), repo: s.repo.clone(), env: s.env.clone() }
+    other.env.push("TMPDIR=$tmp")
+    other.env.retain { e => !e.starts_with("TMPDIR=") || e == "TMPDIR=$tmp" }
+    other
+}
+
+@timeout(ms: 600000)
+test "a tampered file produces no output, whether it fits in memory or not" {
+    provide { std.sys.Host, gitcrypt.crypto.CommonCrypto } {
+        let dir = std.r#test.TempDir.with_prefix("gitcrypt spill")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        for p in pairs() {
+            if p.b != (std.sys.Env.var("GIT_CRYPT_BLOOD") ?? "") { continue }
+            let s = Box.new(dir, p.name)?
+            let key_arg = "--key-file=${s.dir}/key"
+            let _ = s.run(p.a, ["keygen", "${s.dir}/key"])?
+            let sizes: Vec<u64> = [1, 5000, 70_000, 524_288, 524_289, 9_437_189]
+            for len in sizes {
+                let sealed = s.pipe(p.a, ["clean", key_arg.clone()], noise(len))?
+                let damaged: Vec<Vec<u8>> = [sealed.slice(0, sealed.len() - 1)]
+                // The nonce, then the start, middle and end of the contents.
+                let places: Vec<u64> = [10, 22, 22 + len / 2, sealed.len() - 1]
+                for at in places {
+                    let bad = sealed.clone()
+                    bad[at] = bad[at] ^ 0x80
+                    damaged.push(move bad)
+                }
+                let longer = sealed.clone()
+                longer.push(0)
+                damaged.push(move longer)
+                for bad in damaged {
+                    let ran = s.try_run(p.b, ["smudge", key_arg.clone()], bad)?
+                    assert ran.code == 1 && ran.out.len() == 0 && ran.err.contains("tampered")
+                    s.write("bad", bad)?
+                    let shown = s.try_run(p.b, ["diff", key_arg.clone(), "bad"], b"")?
+                    assert shown.code == 1 && shown.out.len() == 0 && shown.err.contains("tampered")
+                }
+            }
+            assert std.sys.Fs.list("${s.dir}/tmp")?.len() == 0
+        }
+    }
+}
+
+@timeout(ms: 300000)
+test "trouble with the temporary file stops before any output" {
+    provide { std.sys.Host, gitcrypt.crypto.CommonCrypto } {
+        let dir = std.r#test.TempDir.with_prefix("gitcrypt tmp")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        for p in pairs() {
+            if p.b != (std.sys.Env.var("GIT_CRYPT_BLOOD") ?? "") { continue }
+            let s = Box.new(dir, p.name)?
+            let b = p.b.clone()
+            let key_arg = "--key-file=${s.dir}/key"
+            let _ = s.run(p.a, ["keygen", "${s.dir}/key"])?
+            let (small, big) = (noise(300_000), noise(9_500_000))
+            let small_sealed = s.pipe(p.a, ["clean", key_arg.clone()], small)?
+            let big_sealed = s.pipe(p.a, ["clean", key_arg.clone()], big)?
+
+            let locked = "${s.dir}/locked"
+            std.sys.Fs.make_dir_all(locked)?
+            let _ = s.run("chmod", ["500", locked.clone()])?
+            let places: Vec<str> = [locked.clone(), "${s.dir}/missing"]
+            for place in places {
+                let t = s.with_tmp(place)
+                // Small files need no temporary file.
+                assert t.pipe(b, ["clean", key_arg.clone()], small)?.eq(small_sealed)
+                assert t.pipe(b, ["smudge", key_arg.clone()], small_sealed)?.eq(small)
+                let sealing = t.try_run(b, ["clean", key_arg.clone()], big)?
+                assert sealing.code == 1 && sealing.out.len() == 0 && sealing.err.contains("temporary file")
+                let opening = t.try_run(b, ["smudge", key_arg.clone()], big_sealed)?
+                assert opening.code == 1 && opening.out.len() == 0 && opening.err.contains("temporary file")
+            }
+
+            // Like a full disk: a limit of 256 KiB per file.
+            let limited = "trap '' XFSZ; ulimit -f 512; exec \"$$@\""
+            let sealing = s.try_run("sh", ["-c", limited.clone(), "sh", b.clone(), "clean", key_arg.clone()], big)?
+            assert sealing.code == 1 && sealing.out.len() == 0 && sealing.err.contains("temporary file")
+            let opening = s.try_run("sh", ["-c", limited.clone(), "sh", b.clone(), "smudge", key_arg.clone()], big_sealed)?
+            assert opening.code == 1 && opening.out.len() == 0 && opening.err.contains("temporary file")
+            assert std.sys.Fs.list("${s.dir}/tmp")?.len() == 0
+        }
+    }
+}
+
+@timeout(ms: 300000)
+test "legacy keys" {
+    provide { std.sys.Host, gitcrypt.crypto.CommonCrypto } {
+        let dir = std.r#test.TempDir.with_prefix("gitcrypt legacy")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        for p in pairs() {
+            let s = Box.new(dir, p.name)?
+            let (legacy, new_a, new_b) = ("${s.dir}/legacy", "${s.dir}/a", "${s.dir}/b")
+            std.sys.Fs.write(legacy, noise(96))?
+            let _ = s.run(p.a, ["migrate-key", legacy.clone(), new_a.clone()])?
+            let _ = s.run(p.b, ["migrate-key", legacy.clone(), new_b.clone()])?
+            assert std.sys.Fs.read(new_a)?.eq(std.sys.Fs.read(new_b)?)
+            assert mode(new_a)? == 0o600
+
+            let sealed = s.pipe(p.a, ["clean", legacy.clone()], b"old")?
+            assert s.pipe(p.b, ["smudge", legacy.clone()], sealed)?.eq(b"old")
+            assert s.pipe(p.b, ["smudge", "--key-file=$new_b"], sealed)?.eq(b"old")
+
+            let sizes: Vec<u64> = [0, 95, 97]
+            for len in sizes {
+                std.sys.Fs.write(legacy, noise(len))?
+                assert s.try_run(p.b, ["migrate-key", legacy.clone(), "-"], b"")?.code == 1
+            }
+        }
+    }
+}
+
+@timeout(ms: 300000)
+test "status reports and fixes" {
+    provide { std.sys.Host, gitcrypt.crypto.CommonCrypto } {
+        let dir = std.r#test.TempDir.with_prefix("gitcrypt status")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        for p in pairs() {
+            let s = Box.new(dir, p.name)?
+            s.write_text("secret.txt", "committed too early\n")?
+            s.write_text("public.txt", "hello\n")?
+            s.commit()?
+            s.write_text(".gitattributes", "secret* filter=git-crypt diff=git-crypt\nnodiff filter=git-crypt\n")?
+            let _ = s.run(p.a, ["init"])?
+            s.write_text("nodiff", "x")?
+            s.write_text("secret.untracked", "x")?
+            let _ = s.git(["add", "nodiff"])?
+
+            let asked: Vec<str> = ["status", "status -e", "status -u", "status public.txt"]
+            for line in asked {
+                let (x, y) = (s.try_run(p.a, line.split(" "), b"")?, s.try_run(p.b, line.split(" "), b"")?)
+                assert x.code == y.code
+                let shown = std.text.from_utf8_lossy(x.out).replace("git-crypt-blood", "git-crypt")
+                assert shown == std.text.from_utf8_lossy(y.out).replace("git-crypt-blood", "git-crypt")
+                if line == "status" {
+                    assert shown.contains("NOT ENCRYPTED")
+                    assert shown.contains("attribute not set")
+                }
+            }
+
+            let fixed = std.text.from_utf8_lossy(s.run(p.b, ["status", "-f"])?)
+            assert fixed.contains("secret.txt: staged encrypted version")
+            assert fixed.contains("Staged 1 encrypted file.")
+            assert gitcrypt.crypto.starts_with_magic(s.git(["cat-file", "blob", ":secret.txt"])?)
+            assert s.try_run(p.b, ["status", "-e", "-u"], b"")?.code == 2
+        }
+    }
+}
+
+priv fn use_fake_gpg(s: Box) needs { gitcrypt.Sys } fails { std.sys.IoError } {
+    let _ = s.git(["config", "gpg.program", std.sys.Fs.resolve("tests/fake-gpg.sh")?])?
+}
+
+/// The exit status of `unlock` for the owner of a fake secret key.
+priv fn unlock_as(s: Box, tool: str, secret: str) -> u8 needs { std.sys.Process } fails { std.sys.IoError } {
+    let owner = Box { dir: s.dir.clone(), repo: s.repo.clone(), env: s.env.clone() }
+    owner.env.push("FAKE_GPG_SECRET=$secret")
+    owner.try_run(tool, ["unlock"], b"")?.code
+}
+
+/// Uses a stub in place of gpg, so this covers our use of gpg and the `.git-crypt` layout, but
+/// not GnuPG itself.
+@timeout(ms: 300000)
+test "gpg users" {
+    provide { std.sys.Host, gitcrypt.crypto.CommonCrypto } {
+        let dir = std.r#test.TempDir.with_prefix("gitcrypt gpg")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        for p in pairs() {
+            let b = p.b.clone()
+            let s = Box.new(dir, p.name)?
+            use_fake_gpg(s)?
+            let _ = s.run(p.a, ["init"])?
+            let _ = s.run(p.a, ["init", "-k", "team"])?
+            s.write_text(".gitattributes", ATTRIBUTES)?
+            s.write_text("secret.txt", "default key")?
+            s.write_text("plan.team", "team key")?
+            s.commit()?
+
+            let _ = s.run(p.a, ["add-gpg-user", "alice@example.com"])?
+            let _ = s.run(b, ["add-gpg-user", "--trusted", "bob"])?
+            let _ = s.run(b, ["add-gpg-user", "-k", "team", "0x$ALICE"])?
+            let made: Vec<str> = ["default/0/$ALICE", "default/0/$BOB", "team/0/$ALICE"]
+            for path in made { assert s.blob(".git-crypt/keys/$path.gpg")?.len() > 0 }
+            assert s.git_text(["log", "--format=%B"])?.contains(
+                "Add 1 git-crypt collaborator\n\nNew collaborators:\n\n    $BOB\n        bob <bob@example.com>\n",
+            )
+
+            let tools: Vec<str> = [p.a.clone(), b.clone()]
+            for tool in tools {
+                let _ = s.run(b, ["lock", "--all"])?
+                assert unlock_as(s, tool, "")? == 1
+                assert s.is_sealed("secret.txt")?
+                // Bob only has the default key.
+                assert unlock_as(s, tool, BOB)? == 0
+                assert s.holds("secret.txt", "default key")?
+                assert s.is_sealed("plan.team")?
+                assert unlock_as(s, tool, ALICE)? == 0
+                assert s.holds("plan.team", "team key")?
+            }
+
+            let nobody = s.try_run(b, ["add-gpg-user", "nobody"], b"")?
+            assert nobody.code == 1 && nobody.err.contains("not found")
+            let vague = s.try_run(b, ["add-gpg-user", "example.com"], b"")?
+            assert vague.code == 1 && vague.err.contains("more than one")
+        }
+    }
+}
+
+/// The tree and log after a tool adds a user, starting from a fixed key.
+priv fn state_after(dir: std.r#test.TempDir, name: str, tool: str) -> str
+    needs { gitcrypt.Sys } fails { std.sys.IoError } {
+    let s = Box.new(dir, name)?
+    use_fake_gpg(s)?
+    let _ = s.git(["config", "git-crypt.repoStateDir", "etc/crypt"])?
+    let (legacy, key) = ("${s.dir}/legacy", "${s.dir}/key")
+    std.sys.Fs.write(legacy, noise(96))?
+    let _ = s.run(tool, ["migrate-key", legacy.clone(), key.clone()])?
+    s.write_text("file", "x")?
+    s.commit()?
+    let _ = s.run(tool, ["unlock", key.clone()])?
+    let _ = s.run(tool, ["add-gpg-user", "alice"])?
+    "${s.git_text(["ls-tree", "-r", "HEAD"])?}${s.git_text(["log", "--format=%B"])?}"
+}
+
+@timeout(ms: 300000)
+test "the state directory is identical" {
+    provide { std.sys.Host, gitcrypt.crypto.CommonCrypto } {
+        let dir = std.r#test.TempDir.with_prefix("gitcrypt state")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        for p in pairs() {
+            let made = state_after(dir, "a${p.name}", p.a)?
+            assert made.contains("etc/crypt/keys/default/0/$ALICE.gpg")
+            assert made == state_after(dir, "b${p.name}", p.b)?
+        }
+    }
+}

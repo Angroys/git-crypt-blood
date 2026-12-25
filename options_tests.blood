@@ -1,0 +1,26 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace gitcrypt.options
+
+/// The options seen and the remaining arguments as one line, or `bad`.
+priv fn run(words: str) -> str {
+    let args: Vec<std.path.OsPath> = []
+    for w in words.split(" ") { args.push(std.path.OsPath.from_str(w)) }
+    try {
+        let p = parse([Opt { short: "-a", long: "--all" }, key_name(), Opt { short: "-e", long: "" }], args)?
+        let out = if p.has("--all") { "all" } else { "" }
+        if p.has("-e") { out.push("e") }
+        if p.value("--key-name") is .Some(v) { out.push(" key=${v.to_str_lossy()}") }
+        for r in p.rest { out.push(" ${r.to_str_lossy()}") }
+        out
+    } catch { gitcrypt.Stop { usage, .. } => if usage { "bad" } else { "wrong kind" } }
+}
+
+test "spellings" {
+    let same: Vec<str> = ["-a -k x f", "-akx f", "-ak x f", "--all --key-name=x f", "--key-name x --all -- f", "-ky -k x -a f"]
+    for words in same { assert run(words) == "all key=x f" }
+    assert run("- -a") == " - -a"
+    assert run("-e --") == "e"
+    assert run("--key-name= f") == " key= f"
+    let bad: Vec<str> = ["-z", "--all=1", "-k", "--key-name", "--no", "-e="]
+    for words in bad { assert run(words) == "bad" }
+}

@@ -1,0 +1,397 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Blood port of git-crypt, Copyright 2012-2015 Andrew Ayer.
+
+/// Everything we ask git to do, and how we start other programs.
+namespace gitcrypt.git
+
+/// Paths per `git checkout`, to stay under the argument length limit.
+const CHECKOUT_BATCH_SIZE: u64 = 100
+const READ_SIZE: u64 = 65_536
+
+/// A program and its arguments, as bytes, since file names need not be UTF-8.
+pub struct Argv { priv words: Vec<std.bytes.Bytes> }
+
+pub fn Argv.new(program: std.path.OsPath) -> Argv { Argv { words: [program.clone().into_bytes()] } }
+
+pub fn Argv.git(args: [str]) -> Argv {
+    let a = Argv.new(std.path.OsPath.from_str("git"))
+    a.add(args)
+    a
+}
+
+pub fn Argv.add(mut a: Argv, args: [str]) {
+    for s in args { a.words.push(std.bytes.Bytes.from_vec(std.bytes.of_str(s))) }
+}
+
+pub fn Argv.add_bytes(mut a: Argv, arg: [u8]) {
+    let b = std.bytes.Bytes.with_capacity(arg.len)
+    b.push_bytes(arg)
+    a.words.push(move b)
+}
+
+pub fn Argv.add_paths(mut a: Argv, paths: [std.path.OsPath]) {
+    for p in paths { a.add_bytes(p.view_of()) }
+}
+
+/// Children share our terminal and process group, so Ctrl-C and passphrase prompts work.
+pub fn shared_streams(stdin: std.sys.StdinMode) -> std.sys.SpawnOptions {
+    std.sys.SpawnOptions { stdin, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }
+}
+
+pub fn Argv.raw(move a: Argv) -> std.sys.RawCommand { std.sys.RawCommand.new(move a.words) }
+
+/// Runs a command and says whether it exited with 0. A program that cannot start is reported.
+pub fn Argv.succeeds(move a: Argv) -> bool needs { gitcrypt.Sys } {
+    try { std.sys.run_raw_inherit(a.raw(), shared_streams(.Inherit))? == .Code(0) } catch {
+        e => { std.sys.Stdio.eprintln("$e"); false }
+    }
+}
+
+pub struct Captured {
+    pub exit: std.sys.Exit
+    pub out: std.bytes.Bytes
+}
+
+pub fn Captured.ok(c: Captured) -> bool { c.exit == .Code(0) }
+
+/// Runs a command and collects its standard output. A program that cannot start is reported
+/// and answers `.Unknown`.
+pub fn Argv.capture(move a: Argv) -> Captured needs { gitcrypt.Sys } {
+    a.capture_until(std.u64.MAX)
+}
+
+/// Like [[Argv.capture]], but stops the command once it has written `enough` bytes, and then
+/// answers as if it had exited with 0.
+pub fn Argv.capture_until(move a: Argv, enough: u64) -> Captured needs { gitcrypt.Sys } {
+    let out = std.bytes.Bytes.new()
+    let exit = try {
+        let child = std.sys.spawn_stdout_raw(a.raw(), shared_streams(.Inherit))?
+        let failed: Option<std.sys.IoError> = .None
+        while out.len() < enough {
+            out.reserve(READ_SIZE)
+            let n = try { child.read_some(mut out)? } catch { e => { failed = .Some(e); 0 } }
+            if n == 0 { break }
+        }
+        if out.len() >= enough || failed.is_some() {
+            child.abort()
+            if move failed is .Some(e) { fail e }
+            std.sys.Exit.Code(0)
+        } else {
+            child.close()?
+        }
+    } catch {
+        e => { std.sys.Stdio.eprintln("$e"); .Unknown }
+    }
+    Captured { exit, out }
+}
+
+fn not_a_repo(what: str) -> gitcrypt.Stop {
+    gitcrypt.Stop.error("'git $what' failed - is this a Git repository?")
+}
+
+fn capture_ok(move a: Argv, what: str) -> std.bytes.Bytes needs { gitcrypt.Sys } fails { gitcrypt.Stop } {
+    let c = a.capture()
+    if !c.ok() { fail not_a_repo(what) }
+    move c.out
+}
+
+fn first_line(out: std.bytes.Bytes) -> std.path.OsPath {
+    let line = out.view_of()
+    for i in 0..line.len {
+        if line[i] == '\n' { return std.path.OsPath.from_bytes(line[..i]) }
+    }
+    std.path.OsPath.from_bytes(line)
+}
+
+/// The name of the git filter and diff driver for a key.
+pub fn attribute_name(key_name: Option<str>) -> str {
+    match key_name { .Some(name) => "git-crypt-$name", .None => "git-crypt" }
+}
+
+fn set_config(name: str, value: [u8]) needs { gitcrypt.Sys } fails { gitcrypt.Stop } {
+    let a = Argv.git(["config", name.clone()])
+    a.add_bytes(value)
+    if !a.succeeds() { fail gitcrypt.Stop.error("'git config' failed") }
+}
+
+fn has_config(name: str) -> bool needs { gitcrypt.Sys } fails { gitcrypt.Stop } {
+    match Argv.git(["config", "--get-all", name.clone()]).capture().exit {
+        .Code(code) if code < 2 => code == 0
+        _ => fail gitcrypt.Stop.error("'git config' failed")
+    }
+}
+
+pub fn get_config(name: str) -> Option<std.path.OsPath> needs { gitcrypt.Sys } {
+    let c = Argv.git(["config", "--get", name.clone()]).capture()
+    if c.ok() { .Some(first_line(c.out)) } else { .None }
+}
+
+fn remove_config_section(name: str) needs { gitcrypt.Sys } fails { gitcrypt.Stop } {
+    if !Argv.git(["config", "--remove-section", name.clone()]).succeeds() { fail gitcrypt.Stop.error("'git config' failed") }
+}
+
+/// How git should call us back: the absolute path if we were started by path, or the bare name
+/// if we were found through `$PATH`.
+fn our_exe_path() -> std.path.OsPath needs { gitcrypt.Sys } fails { gitcrypt.Stop } {
+    let argv0 = std.path.OsPath.from_owned_bytes(std.sys.Env.arg0_bytes() ?? std.bytes.Bytes.new())
+    let name = argv0.view_of()
+    if (name.len > 0 && name[0] == '/') || !has_slash(name) { return argv0 }
+    try { std.path.OsPath.from_str(std.sys.Fs.resolve(argv0.to_str()?)?) } catch {
+        std.sys.IoError { kind, path } => fail gitcrypt.Stop.system("realpath", path, std.sys.io(kind, ""))
+        std.Malformed { .. } => fail gitcrypt.Stop.error("the path of this program is not UTF-8")
+    }
+}
+
+fn has_slash(name: [u8]) -> bool {
+    for c in name { if c == '/' { return true } }
+    false
+}
+
+fn escape_shell_arg(arg: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('"')
+    for c in arg {
+        if c == '"' || c == '\\' || c == '$' || c == '`' { out.push_byte('\\') }
+        out.push_byte(c)
+    }
+    out.push_byte('"')
+    out
+}
+
+fn filter_command(exe: std.bytes.Bytes, verb: str, key_name: Option<str>) -> std.bytes.Bytes {
+    let value = exe.clone()
+    value.push_str(" $verb")
+    // Validated key names need no escaping.
+    if key_name is .Some(name) { value.push_str(" --key-name=$name") }
+    value
+}
+
+pub fn configure_filters(key_name: Option<str>) needs { gitcrypt.Sys } fails { gitcrypt.Stop } {
+    let exe = escape_shell_arg(our_exe_path()?.view_of())
+    let name = attribute_name(key_name)
+    set_config("filter.$name.smudge", filter_command(exe, "smudge", key_name))?
+    set_config("filter.$name.clean", filter_command(exe, "clean", key_name))?
+    set_config("filter.$name.required", b"true")?
+    set_config("diff.$name.textconv", filter_command(exe, "diff", key_name))?
+}
+
+pub fn deconfigure_filters(key_name: Option<str>) needs { gitcrypt.Sys } fails { gitcrypt.Stop } {
+    let name = attribute_name(key_name)
+    if has_config("filter.$name.smudge")? || has_config("filter.$name.clean")? || has_config("filter.$name.required")? {
+        remove_config_section("filter.$name")?
+    }
+    if has_config("diff.$name.textconv")? { remove_config_section("diff.$name")? }
+}
+
+/// Where the unlocked keys live, inside the git directory.
+pub fn internal_keys_path() -> std.path.OsPath needs { gitcrypt.Sys } fails { gitcrypt.Stop } {
+    let dir = first_line(capture_ok(Argv.git(["rev-parse", "--git-dir"]), "rev-parse --git-dir")?)
+    dir.join_str("git-crypt/keys")
+}
+
+/// The committed state directory, `.git-crypt` unless configured otherwise.
+pub fn repo_state_path() -> std.path.OsPath needs { gitcrypt.Sys } fails { gitcrypt.Stop } {
+    let top = first_line(capture_ok(Argv.git(["rev-parse", "--show-toplevel"]), "rev-parse --show-toplevel")?)
+    // Happens in a bare repository.
+    if top.is_empty() { fail gitcrypt.Stop.error("Could not determine Git working tree - is this a non-bare repo?") }
+    let dir = get_config("git-crypt.repoStateDir") ?? std.path.OsPath.from_str(".git-crypt")
+    // Always relative to the work tree, even if it starts with a slash.
+    let path = top.into_bytes()
+    path.push_byte('/')
+    path.push_bytes(dir.view_of())
+    std.path.OsPath.from_owned_bytes(move path)
+}
+
+/// True if no tracked file has changes.
+pub fn work_tree_is_clean() -> bool needs { gitcrypt.Sys } fails { gitcrypt.Stop } {
+    capture_ok(Argv.git(["status", "-uno", "--porcelain"]), "status")?.is_empty()
+}
+
+pub struct ListedFile {
+    pub name: std.path.OsPath
+    /// `.None` for untracked files.
+    pub object_id: Option<str>
+}
+
+/// Regular files in the index, and untracked ones too if asked. Without `paths` this covers the
+/// whole work tree.
+pub fn list_files(untracked: bool, paths: [std.path.OsPath]) -> Vec<ListedFile>
+    needs { gitcrypt.Sys } fails { gitcrypt.Stop } {
+    let a = Argv.git(["ls-files", "-cstz"])
+    if untracked { a.add(["-o", "--exclude-standard"]) }
+    a.add(["--"])
+    if paths.len == 0 {
+        let top = first_line(capture_ok(Argv.git(["rev-parse", "--show-cdup"]), "rev-parse --show-cdup")?)
+        if !top.is_empty() { a.add_bytes(top.view_of()) }
+    } else {
+        a.add_paths(paths)
+    }
+    let out = capture_ok(move a, "ls-files")?
+    let files: Vec<ListedFile> = []
+    let fields = Fields { data: out.view_of(), at: 0 }
+    while fields.next() is .Some(record) {
+        if parse_listed_file(record)? is .Some(file) { files.push(file) }
+    }
+    files
+}
+
+/// Walks NUL-terminated fields.
+@derive(Copy)
+struct Fields {
+    data: [u8]
+    at: u64
+}
+
+fn Fields.next(mut f: Fields) -> Option<[u8]> {
+    if f.at >= f.data.len { return .None }
+    let from = f.at
+    while f.at < f.data.len && f.data[f.at] != 0 { f.at += 1 }
+    let field = f.data[from..f.at]
+    f.at += 1
+    .Some(field)
+}
+
+/// Parses `? NAME` or `TAG MODE OBJECT STAGE\tNAME`; `.None` for symlinks and submodules, which
+/// are never filtered.
+fn parse_listed_file(record: [u8]) -> Option<ListedFile> fails { gitcrypt.Stop } {
+    if record.len > 2 && record[0] == '?' && record[1] == ' ' {
+        return .Some(ListedFile { name: std.path.OsPath.from_bytes(record[2..]), object_id: .None })
+    }
+    let tab: u64 = 0
+    while tab < record.len && record[tab] != '\t' { tab += 1 }
+    let fields = (std.bytes.to_str(record[..tab]) ?? "").split(" ")
+    if tab == record.len || fields.len() < 3 {
+        fail gitcrypt.Stop.error("unexpected output from 'git ls-files'")
+    }
+    // 100644 or 100755
+    if !fields[1].starts_with("100") { return .None }
+    .Some(ListedFile { name: std.path.OsPath.from_bytes(record[tab + 1..]), object_id: .Some(fields[2].clone()) })
+}
+
+pub struct Attributes {
+    pub filter: str = ""
+    pub diff: str = ""
+}
+
+fn attribute_value(raw: [u8]) -> str {
+    let v = std.text.from_utf8_lossy(raw)
+    if v == "unspecified" || v == "unset" || v == "set" { "" } else { v }
+}
+
+/// Looks up the filter and diff attributes of every file with one git process.
+pub fn attributes(files: [ListedFile]) -> Vec<Attributes> needs { gitcrypt.Sys } fails { gitcrypt.Stop } {
+    if files.len == 0 { return [] }
+    let names = std.bytes.Bytes.new()
+    for f in files {
+        names.push_bytes(f.name.view_of())
+        names.push_byte(0)
+    }
+    let command = std.sys.command("git")
+    command.args = ["check-attr", "--stdin", "-z", "filter", "diff"]
+    let out = std.bytes.Bytes.new()
+    let exit = try {
+        let options = shared_streams(.Pipe)
+        options.stdout = .Capture
+        let child = std.sys.spawn_io(command, options)?
+        // Reads the answers while writing. If git dies, its exit status tells the story.
+        child.write_all(names) ?? ()
+        child.close_stdin()
+        while (child.read_stdout_some(mut out) ?? 0) > 0 {}
+        child.close_exit()?
+    } catch { std.sys.IoError { path, kind } => fail gitcrypt.Stop.system("spawn", path, std.sys.io(kind, "")) }
+    if exit != .Code(0) { fail not_a_repo("check-attr") }
+
+    // NAME\0filter\0VALUE\0NAME\0diff\0VALUE\0 per file
+    let fields = Fields { data: out.view_of(), at: 0 }
+    let found: Vec<Attributes> = []
+    while found.len() < files.len {
+        let a = Attributes {}
+        for i in 0..6 {
+            let .Some(field) = fields.next() else { fail not_a_repo("check-attr") }
+            if i == 2 { a.filter = attribute_value(field) }
+            if i == 5 { a.diff = attribute_value(field) }
+        }
+        found.push(move a)
+    }
+    found
+}
+
+/// Names of the tracked files that belong to a key, relative to the current directory.
+pub fn encrypted_files(key_name: Option<str>) -> Vec<std.path.OsPath> needs { gitcrypt.Sys } fails { gitcrypt.Stop } {
+    let files = list_files(false, [])?
+    let found = attributes(files)?
+    let wanted = attribute_name(key_name)
+    let names: Vec<std.path.OsPath> = []
+    for i in 0..files.len() {
+        if found[i].filter == wanted { names.push(files[i].name.clone()) }
+    }
+    names
+}
+
+pub fn blob_is_encrypted(object_id: str) -> bool needs { gitcrypt.Sys } fails { gitcrypt.Stop } {
+    let c = Argv.git(["cat-file", "blob", object_id.clone()]).capture_until(gitcrypt.crypto.MAGIC.len())
+    if !c.ok() { fail not_a_repo("cat-file") }
+    gitcrypt.crypto.starts_with_magic(c.out)
+}
+
+/// For passing real file names, which must not be treated as glob patterns.
+fn literal(args: [str]) -> Argv {
+    let a = Argv.git(["--literal-pathspecs"])
+    a.add(args)
+    a
+}
+
+pub fn staged_file_is_encrypted(name: std.path.OsPath) -> bool needs { gitcrypt.Sys } fails { gitcrypt.Stop } {
+    let a = literal(["ls-files", "-cstz", "--"])
+    a.add_bytes(name.view_of())
+    let out = capture_ok(move a, "ls-files")?
+    let fields = Fields { data: out.view_of(), at: 0 }
+    let .Some(record) = fields.next() else { return false }
+    let .Some(file) = parse_listed_file(record)? else { return false }
+    let .Some(id) = file.object_id else { return false }
+    blob_is_encrypted(id)?
+}
+
+pub fn add(paths: [std.path.OsPath]) -> bool needs { gitcrypt.Sys } {
+    let a = literal(["add", "--"])
+    a.add_paths(paths)
+    a.succeeds()
+}
+
+pub fn commit(message: str, paths: [std.path.OsPath]) -> bool needs { gitcrypt.Sys } {
+    let a = literal(["commit", "-m"])
+    a.add([message.clone()])
+    a.add(["--"])
+    a.add_paths(paths)
+    a.succeeds()
+}
+
+/// Checks files out again so that they pass through the current filters.
+pub fn refresh(paths: [std.path.OsPath]) -> bool needs { gitcrypt.Sys } fails { gitcrypt.Stop } {
+    // git skips files whose mtime has not changed, so touch them all first.
+    for p in paths { touch(p)? }
+    let at: u64 = 0
+    while at < paths.len {
+        let end = std.num.min(at + CHECKOUT_BATCH_SIZE, paths.len)
+        let a = literal(["checkout", "--"])
+        a.add_paths(paths[at..end])
+        if !a.succeeds() { return false }
+        at = end
+    }
+    true
+}
+
+/// Sets the modification time to now. A missing file is not an error.
+pub fn touch(path: std.path.OsPath) needs { std.sys.Fs } fails { gitcrypt.Stop } {
+    try {
+        if path.is_valid_utf8() {
+            std.sys.Fs.set_times(path.to_str_lossy(), .Now, .Now)?
+        } else {
+            let fd = std.sys.Fs.open_mode_os(path, .Read, 0)?
+            defer std.sys.close_quiet(move fd)
+            std.sys.Fs.set_times_fd(fd, .Now, .Now)?
+        }
+    } catch {
+        e => if e.kind != .NotFound { fail gitcrypt.Stop.system("utimes", path.to_str_lossy(), e) }
+    }
+}

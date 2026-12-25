@@ -1,0 +1,24 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Blood port of git-crypt, Copyright 2012-2015 Andrew Ayer.
+
+/// Failures that end the program with a message.
+namespace gitcrypt
+
+pub struct Stop {
+    pub text: str
+    /// The user mistyped an option: show the command's help and exit with 2.
+    pub usage: bool = false
+}
+
+pub fn Stop.error(why: str) -> Stop { Stop { text: "Error: $why" } }
+
+pub fn Stop.gpg(why: str) -> Stop { Stop { text: "GPG error: $why" } }
+
+pub fn Stop.system(action: str, target: str, e: std.sys.IoError) -> Stop {
+    Stop { text: "System error: $action: $target: ${e.kind}" }
+}
+
+pub fn Stop.option(name: str, why: str) -> Stop { Stop { text: "Error: $name: $why", usage: true } }
+
+/// The machine services this program uses.
+pub bundle Sys = { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio, std.sys.Random.Live, crypto.CommonCrypto }

@@ -1,0 +1,98 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Blood port of git-crypt, Copyright 2012-2015 Andrew Ayer.
+
+namespace gitcrypt.help
+
+pub fn usage(argv0: str) -> str {
+    """
+    Usage: $argv0 COMMAND [ARGS ...]
+
+    Common commands:
+      init                 generate a key and prepare repo to use git-crypt
+      status               display which files are encrypted
+      lock                 de-configure git-crypt and re-encrypt files in work tree
+
+    GPG commands:
+      add-gpg-user USERID  add the user with the given GPG user ID as a collaborator
+      unlock               decrypt this repo using the in-repo GPG-encrypted key
+
+    Symmetric key commands:
+      export-key FILE      export this repo's symmetric key to the given file
+      unlock KEYFILE       decrypt this repo using the given symmetric key
+
+    Legacy commands:
+      init KEYFILE         alias for 'unlock KEYFILE'
+      keygen KEYFILE       generate a git-crypt key in the given file
+      migrate-key OLD NEW  migrate the legacy key file OLD to the new format in NEW
+
+    See 'git-crypt-blood help COMMAND' for more information on a specific command.
+
+    """
+}
+
+/// The help for one command, or `.None` for a name without any.
+pub fn command(name: str) -> Option<str> {
+    let text = match name {
+        "init" => """
+            Usage: git-crypt-blood init [OPTIONS]
+
+                -k, --key-name KEYNAME      Initialize the given key, instead of the default
+
+
+            """
+        "unlock" => """
+            Usage: git-crypt-blood unlock
+               or: git-crypt-blood unlock KEY_FILE ...
+
+            """
+        "lock" => """
+            Usage: git-crypt-blood lock [OPTIONS]
+
+                -a, --all                Lock all keys, instead of just the default
+                -k, --key-name KEYNAME   Lock the given key, instead of the default
+                -f, --force              Lock even if unclean (you may lose uncommitted work)
+
+
+            """
+        "add-gpg-user" => """
+            Usage: git-crypt-blood add-gpg-user [OPTIONS] GPG_USER_ID ...
+
+                -k, --key-name KEYNAME      Add GPG user to given key, instead of default
+                -n, --no-commit             Don't automatically commit
+                --trusted                   Assume the GPG user IDs are trusted
+
+
+            """
+        "export-key" => """
+            Usage: git-crypt-blood export-key [OPTIONS] FILENAME
+
+                -k, --key-name KEYNAME      Export the given key, instead of the default
+
+            When FILENAME is -, export to standard out.
+
+            """
+        "keygen" => """
+            Usage: git-crypt-blood keygen FILENAME
+
+            When FILENAME is -, write to standard out.
+
+            """
+        "migrate-key" => """
+            Usage: git-crypt-blood migrate-key OLDFILENAME NEWFILENAME
+
+            Use - to read from standard in/write to standard out.
+
+            """
+        "status" => """
+            Usage: git-crypt-blood status [OPTIONS] [FILE ...]
+
+                -e             Show encrypted files only
+                -u             Show unencrypted files only
+                -f, --fix      Fix problems with the repository
+
+
+            """
+        _ => return .None
+    }
+    .Some(text)
+}

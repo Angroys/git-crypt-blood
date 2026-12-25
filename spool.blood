@@ -1,0 +1,120 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Blood port of git-crypt, Copyright 2012-2015 Andrew Ayer.
+
+/// Keeps a file's contents for a second pass without holding all of it in memory.
+namespace gitcrypt.spool
+
+/// The most that passes through in one piece.
+pub const CHUNK: u64 = 65_536
+
+const KEY_LEN: u64 = 32
+const NAME_LEN: u64 = 16
+
+/// The first `limit` bytes stay in memory and the rest goes to a temporary file.
+pub linear struct Spool {
+    /// In pieces, so that it can grow without copying or reserving `limit` up front.
+    priv memory: Vec<std.bytes.Bytes>
+    /// Total length of `memory`.
+    priv kept: u64
+    priv limit: u64
+    /// The temporary file, if there is one yet.
+    priv spill: Vec<Spill>
+    /// How many pieces of `memory`, and bytes of the temporary file, have been read back.
+    priv next: u64
+    priv at: u64
+}
+
+pub fn Spool.new(limit: u64) -> Spool {
+    Spool { memory: [], kept: 0, limit, spill: Vec.new_linear<Spill>(), next: 0, at: 0 }
+}
+
+pub fn Spool.has_spilled(s: Spool) -> bool { s.spill.len() > 0 }
+
+/// Adds at most `CHUNK` bytes.
+pub fn Spool.add(mut s: Spool, data: [u8]) needs { gitcrypt.Sys } fails { gitcrypt.Stop } {
+    let kept = std.num.min(data.len, s.limit - s.kept)
+    if kept > 0 {
+        let piece = std.bytes.Bytes.with_capacity(kept)
+        piece.push_bytes(data[..kept])
+        s.memory.push(move piece)
+        s.kept += kept
+    }
+    if kept == data.len { return }
+    if !s.has_spilled() { s.spill.push_linear(Spill.new()?) }
+    s.spill[0].write(data[kept..])?
+}
+
+/// Replaces `out` with the next piece, which is empty at the end. Nothing can be added after this.
+pub fn Spool.read(mut s: Spool, mut out: std.bytes.Bytes) needs { gitcrypt.Sys } fails { gitcrypt.Stop } {
+    out.clear()
+    if s.next < s.memory.len() {
+        out.push_bytes(s.memory[s.next])
+        s.next += 1
+    } else if s.has_spilled() {
+        s.spill[0].read(s.at, mut out)?
+        s.at += out.len()
+    }
+}
+
+pub fn Spool.close(move s: Spool) needs { gitcrypt.Sys } {
+    let Spool { memory, spill, .. } = move s
+    for piece in mut memory { piece.zeroize() }
+    Vec.drain_with(move spill) { move open => open.close() }
+}
+
+/// A temporary file without a name, encrypted under a random key that only this process has.
+linear struct Spill {
+    file: std.os.Fd
+    len: u64
+    key: std.bytes.Bytes
+    stream: gitcrypt.crypto.Keystream
+    /// Encrypted bytes on their way to or from the file.
+    buffer: std.bytes.Bytes
+}
+
+fn file_error(action: str, e: std.sys.IoError) -> gitcrypt.Stop { gitcrypt.Stop.system(action, "temporary file", e) }
+
+fn Spill.new() -> Spill needs { gitcrypt.Sys } fails { gitcrypt.Stop } {
+    let key = gitcrypt.key.random_bytes(KEY_LEN)?
+    let stream = start_stream(key)?
+    errdefer stream.close()
+    let name = gitcrypt.key.random_bytes(NAME_LEN)?
+    let path = std.path.OsPath.from_str("${std.sys.temp_dir()}/git-crypt-blood.${std.enc.hex_str(name)}")
+    let file = try { std.sys.Fs.open_mode_os(path, .ReadWriteCreateNew, 0o600)? } catch { e => fail file_error("open", e) }
+    errdefer std.sys.close_quiet(move file)
+    // Still empty here, so even a crash leaves nothing readable behind.
+    try { std.sys.Fs.remove_os(path)? } catch { e => fail file_error("unlink", e) }
+    Spill { file, len: 0, key, stream, buffer: std.bytes.Bytes.zeroed(CHUNK) }
+}
+
+/// The key is used for this one file only, so the counter can start at 0.
+fn start_stream(key: [u8]) -> gitcrypt.crypto.Keystream needs { gitcrypt.Sys } fails { gitcrypt.Stop } {
+    let counter: [u8; 16] = [0; 16]
+    gitcrypt.crypto.Keystream.new(key, counter)?
+}
+
+fn Spill.write(mut s: Spill, data: [u8]) needs { gitcrypt.Sys } fails { gitcrypt.Stop } {
+    s.stream.apply(data, mut s.buffer.slice_mut(0, data.len))?
+    try { let _ = std.sys.Fs.write_at(s.file, s.len, s.buffer.view_range(0, data.len))? } catch { e => fail file_error("write", e) }
+    s.len += data.len
+}
+
+fn Spill.read(mut s: Spill, at: u64, mut out: std.bytes.Bytes) needs { gitcrypt.Sys } fails { gitcrypt.Stop } {
+    if at == 0 {
+        let again = start_stream(s.key)?
+        std.mem.replace(mut s.stream, move again).close()
+    }
+    let want = std.num.min(CHUNK, s.len - at)
+    s.buffer.clear()
+    let got = try { std.sys.Fs.read_at(s.file, at, want, mut s.buffer)? } catch { e => fail file_error("read", e) }
+    if got != want { fail gitcrypt.Stop { text: "System error: read: temporary file: ended early" } }
+    out.resize(want, 0)
+    s.stream.apply(s.buffer, mut out.slice_mut(0, want))?
+}
+
+fn Spill.close(move s: Spill) needs { gitcrypt.Sys } {
+    let Spill { file, key, stream, .. } = move s
+    std.sys.close_quiet(move file)
+    key.zeroize()
+    stream.close()
+}

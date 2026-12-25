@@ -1,0 +1,133 @@
+// SPDX-License-Identifier: GPL-3.0-or-later AND MIT
+//
+// Blood port of git-crypt's parse_options.cpp, which carries this notice:
+//
+// Copyright 2014 Andrew Ayer
+//
+// Permission is hereby granted, free of charge, to any person obtaining a
+// copy of this software and associated documentation files (the "Software"),
+// to deal in the Software without restriction, including without limitation
+// the rights to use, copy, modify, merge, publish, distribute, sublicense,
+// and/or sell copies of the Software, and to permit persons to whom the
+// Software is furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included
+// in all copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL
+// THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR
+// OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE,
+// ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
+// OTHER DEALINGS IN THE SOFTWARE.
+//
+// Except as contained in this notice, the name(s) of the above copyright
+// holders shall not be used in advertising or otherwise to promote the
+// sale, use or other dealings in this Software without prior written
+// authorization.
+
+
+/// Command line options, kept as the bytes the system passed.
+namespace gitcrypt.options
+
+pub struct Opt {
+    /// `-k`, or empty if there is no short form.
+    pub short: str
+    /// `--key-name`, or empty if there is no long form.
+    pub long: str
+    pub takes_value: bool = false
+}
+
+pub fn key_name() -> Opt { Opt { short: "-k", long: "--key-name", takes_value: true } }
+
+pub struct Parsed {
+    /// Index into the options, and the value (empty for flags), in the order given.
+    priv found: Vec<Found>
+    pub rest: Vec<std.path.OsPath>
+}
+
+struct Found {
+    name: str
+    value: std.path.OsPath
+}
+
+/// Whether an option was given, by its long form, or its short one if it has no other.
+pub fn Parsed.has(p: Parsed, name: str) -> bool { p.found.any({ f => f.name == name }) }
+
+/// The last value given.
+pub fn Parsed.value(p: Parsed, name: str) -> Option<std.path.OsPath> {
+    let last: Option<std.path.OsPath> = .None
+    for f in p.found {
+        if f.name == name { last = .Some(f.value.clone()) }
+    }
+    last
+}
+
+fn find(options: [Opt], name: [u8]) -> view Opt from { options } fails { gitcrypt.Stop } {
+    for i in 0..options.len {
+        if name.len > 0 && (spells(options[i].short, name) || spells(options[i].long, name)) {
+            return options[i]
+        }
+    }
+    fail gitcrypt.Stop.option(std.text.from_utf8_lossy(name), "Invalid option")
+}
+
+fn spells(option: str, name: [u8]) -> bool { std.bytes.of_str(option).view_of().eq(name) }
+
+fn Opt.name(o: Opt) -> str { if o.long.len() > 0 { o.long.clone() } else { o.short.clone() } }
+
+/// Parses leading options and returns them with the remaining arguments.
+pub fn parse(options: [Opt], args: [std.path.OsPath]) -> Parsed fails { gitcrypt.Stop } {
+    let found: Vec<Found> = []
+    let at: u64 = 0
+    while at < args.len {
+        let arg = args[at].view_of()
+        if arg.len < 2 || arg[0] != '-' { break }
+        at += 1
+        if arg.eq(b"--") { break }
+
+        if arg[1] == '-' {
+            let eq = arg.len
+            for i in 0..arg.len {
+                if arg[i] == '=' { eq = i; break }
+            }
+            let o = find(options, arg[..eq])?
+            let value = std.path.OsPath.new()
+            if o.takes_value {
+                if eq < arg.len {
+                    value = std.path.OsPath.from_bytes(arg[eq + 1..])
+                } else {
+                    if at == args.len { fail gitcrypt.Stop.option(o.name(), "Option requires a value") }
+                    value = args[at].clone()
+                    at += 1
+                }
+            } else if eq < arg.len {
+                fail gitcrypt.Stop.option(o.name(), "Option takes no value")
+            }
+            found.push(Found { name: o.name(), value })
+        } else {
+            let i: u64 = 1
+            while i < arg.len {
+                let short: [u8; 2] = ['-', arg[i]]
+                let o = find(options, short)?
+                i += 1
+                let value = std.path.OsPath.new()
+                if o.takes_value {
+                    if i < arg.len {
+                        value = std.path.OsPath.from_bytes(arg[i..])
+                        i = arg.len
+                    } else {
+                        if at == args.len { fail gitcrypt.Stop.option(o.short, "Option requires a value") }
+                        value = args[at].clone()
+                        at += 1
+                    }
+                }
+                found.push(Found { name: o.name(), value })
+            }
+        }
+    }
+    let rest: Vec<std.path.OsPath> = []
+    for i in at..args.len { rest.push(args[i].clone()) }
+    Parsed { found, rest }
+}

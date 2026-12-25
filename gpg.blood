@@ -1,0 +1,90 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Blood port of git-crypt, Copyright 2012-2015 Andrew Ayer.
+
+/// Everything we ask GnuPG to do.
+namespace gitcrypt.gpg
+
+fn gpg(args: [str]) -> gitcrypt.git.Argv needs { gitcrypt.Sys } {
+    let a = gitcrypt.git.Argv.new(gitcrypt.git.get_config("gpg.program") ?? std.path.OsPath.from_str("gpg"))
+    a.add(args)
+    a
+}
+
+/// Column 9 of a `--with-colons` line: the fingerprint or the user ID.
+fn column_9(line: str) -> str fails { gitcrypt.Stop } {
+    let columns = line.split(":")
+    if columns.len() < 10 { fail gitcrypt.Stop.gpg("Malformed output from gpg") }
+    columns[9].clone()
+}
+
+fn lines(c: gitcrypt.git.Captured) -> Vec<str> { std.text.from_utf8_lossy(c.out).split("\n") }
+
+/// The user ID of a key, or an empty string if it is unknown.
+pub fn user_id(fingerprint: str) -> str needs { gitcrypt.Sys } fails { gitcrypt.Stop } {
+    let c = gpg(["--batch", "--with-colons", "--fixed-list-mode", "--list-keys", "0x$fingerprint"]).capture()
+    if !c.ok() { return "" }
+    for line in lines(c) {
+        if line.starts_with("uid:") { return column_9(line)? }
+    }
+    ""
+}
+
+/// Fingerprints of the public keys matching a query such as an email address.
+pub fn lookup_key(query: std.path.OsPath) -> Vec<str> needs { gitcrypt.Sys } fails { gitcrypt.Stop } {
+    let a = gpg(["--batch", "--with-colons", "--fingerprint", "--list-keys"])
+    a.add_bytes(query.view_of())
+    let c = a.capture()
+    let found: Vec<str> = []
+    if !c.ok() { return found }
+    let is_primary = false
+    for line in lines(c) {
+        if line.starts_with("pub:") {
+            is_primary = true
+        } else if line.starts_with("sub:") {
+            is_primary = false
+        } else if is_primary && line.starts_with("fpr:") {
+            found.push(column_9(line)?)
+        }
+    }
+    found
+}
+
+pub fn list_secret_keys() -> Vec<str> needs { gitcrypt.Sys } fails { gitcrypt.Stop } {
+    let c = gpg(["--batch", "--with-colons", "--list-secret-keys", "--fingerprint"]).capture()
+    if !c.ok() { fail gitcrypt.Stop.gpg("gpg --list-secret-keys failed") }
+    let found: Vec<str> = []
+    for line in lines(c) {
+        if line.starts_with("fpr:") { found.push(column_9(line)?) }
+    }
+    found
+}
+
+pub fn encrypt_to_file(path: std.path.OsPath, recipient: str, trusted: bool, data: [u8])
+    needs { gitcrypt.Sys } fails { gitcrypt.Stop } {
+    let a = gpg(["--batch"])
+    if trusted { a.add(["--trust-model", "always"]) }
+    a.add(["-o"])
+    a.add_bytes(path.view_of())
+    a.add(["-r", "0x$recipient", "-e"])
+    let ok = try {
+        let child = std.sys.spawn_stdin_raw(a.raw(), gitcrypt.git.shared_streams(.Pipe))?
+        let wrote = try child.write_all(data)
+        child.close_exit()? == .Code(0) && wrote.is_ok()
+    } catch { e => fail gitcrypt.Stop.system("spawn", e.path, std.sys.io(e.kind, "")) }
+    if !ok { fail gitcrypt.Stop.gpg("Failed to encrypt") }
+}
+
+/// The decrypted contents, or `.None` if gpg refuses. The caller wipes them.
+pub fn decrypt_file(path: std.path.OsPath) -> Option<std.bytes.Bytes> needs { gitcrypt.Sys } fails { gitcrypt.Stop } {
+    let a = gpg(["-q", "-d"])
+    a.add_bytes(path.view_of())
+    try {
+        let child = std.sys.spawn_stdout_raw(a.raw(), gitcrypt.git.shared_streams(.Inherit))?
+        let read = try gitcrypt.key.read_secret({ mut into => child.read_some(mut into)? })
+        let exit = child.close()?
+        let data = read?
+        if exit == .Code(0) { return .Some(data) }
+        data.zeroize()
+        .None
+    } catch { e => fail gitcrypt.Stop.system("spawn", e.path, std.sys.io(e.kind, "")) }
+}

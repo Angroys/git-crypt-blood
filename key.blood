@@ -1,0 +1,238 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Blood port of git-crypt, Copyright 2012-2015 Andrew Ayer.
+
+/// The git-crypt key file format (version 2) and the headerless legacy format.
+namespace gitcrypt.key
+
+const PREAMBLE: [u8; 12] = b"\0GITCRYPTKEY"
+const FORMAT_VERSION: u32 = 2
+const NAME_MAX_LEN: u64 = 128
+const MAX_FIELD_LEN: u32 = 1_048_576
+/// Real key files are under 1 KiB; this only stops us reading endless input.
+const MAX_KEY_FILE_LEN: u64 = 67_108_864
+const SECRET_LEN: u64 = 96
+
+const FIELD_END: u32 = 0
+const HEADER_FIELD_KEY_NAME: u32 = 1
+const KEY_FIELD_VERSION: u32 = 1
+const KEY_FIELD_AES_KEY: u32 = 3
+const KEY_FIELD_HMAC_KEY: u32 = 5
+
+const OWNER_ONLY: u32 = 0o600
+
+@derive(Copy)
+pub enum Bad {
+    Malformed
+    /// The file uses a format or a critical field we do not know.
+    Incompatible
+}
+
+/// One version of a key.
+pub struct Entry {
+    pub version: u32
+    /// The AES key, then the HMAC key.
+    priv secret: std.bytes.Bytes
+}
+
+pub fn Entry.aes_key(e: Entry) -> [u8] { e.secret.view_range(0, gitcrypt.crypto.AES_KEY_LEN) }
+
+pub fn Entry.hmac_key(e: Entry) -> [u8] { e.secret.view_range(gitcrypt.crypto.AES_KEY_LEN, SECRET_LEN) }
+
+/// Bytes from the system's generator for secrets.
+pub fn random_bytes(count: u64) -> std.bytes.Bytes needs { std.sys.Random } fails { gitcrypt.Stop } {
+    try { std.bytes.Bytes.from_vec(std.sys.Random.bytes(count)?) } catch {
+        std.os.Errno { code } => fail gitcrypt.Stop { text: "Crypto error: random_bytes: ${(std.os.Errno { code }).message()}" }
+    }
+}
+
+pub fn Entry.generate(version: u32) -> Entry needs { std.sys.Random } fails { gitcrypt.Stop } {
+    Entry { version, secret: random_bytes(SECRET_LEN)? }
+}
+
+pub struct KeyFile {
+    /// `.None` for the default key.
+    pub name: Option<str>
+    /// Sorted by version, oldest first.
+    priv entries: Vec<Entry>
+}
+
+pub fn KeyFile.new(name: Option<str>) -> KeyFile { KeyFile { name: name.clone(), entries: [] } }
+
+pub fn KeyFile.generate(name: Option<str>) -> KeyFile needs { std.sys.Random } fails { gitcrypt.Stop } {
+    let k = KeyFile.new(name)
+    k.add(Entry.generate(0)?)
+    k
+}
+
+pub fn KeyFile.latest(k: KeyFile) -> Option<view Entry> {
+    if k.entries.len() == 0 { return .None }
+    k.entries.get_view(k.entries.len() - 1)
+}
+
+pub fn KeyFile.version(k: KeyFile, version: u32) -> Option<view Entry> {
+    for i in 0..k.entries.len() {
+        if k.entries[i].version == version { return k.entries.get_view(i) }
+    }
+    .None
+}
+
+/// Adds a version, replacing an equal one.
+pub fn KeyFile.add(mut k: KeyFile, move entry: Entry) {
+    k.entries.retain { e => e.version != entry.version }
+    k.entries.push(move entry)
+    k.entries.sort_by { a, b => a.version.cmp(b.version) }
+}
+
+pub fn KeyFile.keep_only(mut k: KeyFile, version: u32) { k.entries.retain { e => e.version == version } }
+
+/// Reads fields off the front of a key file.
+@derive(Copy)
+struct Reader {
+    data: [u8]
+    at: u64
+}
+
+fn Reader.take(mut r: Reader, len: u64) -> [u8] from { r } fails { Bad } {
+    if len > r.data.len - r.at { fail .Malformed }
+    let from = r.at
+    r.at += len
+    r.data[from..from + len]
+}
+
+fn Reader.be32(mut r: Reader) -> u32 fails { Bad } {
+    std.bytes.load_u32_be(r.take(4)?, 0)
+}
+
+/// Odd field ids are critical, even ones may be ignored.
+fn Reader.skip_unknown(mut r: Reader, id: u32, len: u32) fails { Bad } {
+    if id % 2 == 1 { fail .Incompatible }
+    if len > MAX_FIELD_LEN { fail .Malformed }
+    let _ = r.take(len.to_u64())?
+}
+
+fn Reader.entry(mut r: Reader) -> Entry fails { Bad } {
+    let version: u32 = 0
+    let secret = std.bytes.Bytes.zeroed(SECRET_LEN)
+    while true {
+        let id = r.be32()?
+        if id == FIELD_END { break }
+        let len = r.be32()?
+        if id == KEY_FIELD_VERSION {
+            if len != 4 { fail .Malformed }
+            version = r.be32()?
+        } else if id == KEY_FIELD_AES_KEY {
+            if len != 32 { fail .Malformed }
+            secret.copy_from_slice(0, r.take(32)?, 0, 32)
+        } else if id == KEY_FIELD_HMAC_KEY {
+            if len != 64 { fail .Malformed }
+            secret.copy_from_slice(32, r.take(64)?, 0, 64)
+        } else {
+            r.skip_unknown(id, len)?
+        }
+    }
+    Entry { version, secret }
+}
+
+pub fn parse(data: [u8]) -> KeyFile fails { Bad } {
+    let r = Reader { data, at: 0 }
+    if !r.take(PREAMBLE.len())?.eq(PREAMBLE) { fail .Malformed }
+    if r.be32()? != FORMAT_VERSION { fail .Incompatible }
+
+    let k = KeyFile.new(.None)
+    while true {
+        let id = r.be32()?
+        if id == FIELD_END { break }
+        let len = r.be32()?
+        if id == HEADER_FIELD_KEY_NAME {
+            if len.to_u64() > NAME_MAX_LEN { fail .Malformed }
+            let name = r.take(len.to_u64())?
+            if name_problem(name).is_some() { fail .Malformed }
+            k.name = .Some(std.bytes.to_str(name) ?? "")
+        } else {
+            r.skip_unknown(id, len)?
+        }
+    }
+    while r.at < data.len { k.add(r.entry()?) }
+    k
+}
+
+/// Legacy files are the two raw keys and nothing else.
+pub fn parse_legacy(data: [u8]) -> KeyFile fails { Bad } {
+    if data.len != SECRET_LEN { fail .Malformed }
+    let secret = std.bytes.Bytes.with_capacity(SECRET_LEN)
+    secret.push_bytes(data)
+    let k = KeyFile.new(.None)
+    k.add(Entry { version: 0, secret })
+    k
+}
+
+fn put_field(mut out: std.bytes.Bytes, id: u32, value: [u8]) {
+    out.push_u32_be(id)
+    out.push_u32_be(value.len.to_u32())
+    out.push_bytes(value)
+}
+
+pub fn KeyFile.serialize(k: KeyFile) -> std.bytes.Bytes {
+    // Reserve everything first: growing would leave unwiped copies.
+    let out = std.bytes.Bytes.with_capacity(256 + NAME_MAX_LEN + k.entries.len() * 160)
+    out.push_bytes(PREAMBLE)
+    out.push_u32_be(FORMAT_VERSION)
+    if k.name is .Some(name) { put_field(mut out, HEADER_FIELD_KEY_NAME, std.bytes.of_str(name)) }
+    out.push_u32_be(FIELD_END)
+    // Newest first, as git-crypt orders them.
+    let i = k.entries.len()
+    while i > 0 {
+        i -= 1
+        out.push_u32_be(KEY_FIELD_VERSION)
+        out.push_u32_be(4)
+        out.push_u32_be(k.entries[i].version)
+        put_field(mut out, KEY_FIELD_AES_KEY, k.entries[i].aes_key())
+        put_field(mut out, KEY_FIELD_HMAC_KEY, k.entries[i].hmac_key())
+        out.push_u32_be(FIELD_END)
+    }
+    out
+}
+
+/// Writes the key readable by its owner only, even over an existing file.
+pub fn KeyFile.store(k: KeyFile, path: std.path.OsPath) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(path, .Truncate, OWNER_ONLY)?
+    let wrote = try k.write_private(fd)
+    let closed = try std.sys.Fs.close(move fd)
+    wrote?
+    closed?
+}
+
+fn KeyFile.write_private(k: KeyFile, fd: std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = std.sys.Fs.stat_fd(fd)?
+    if st.kind == .File && st.mode & 0o777 != 0o600 { std.sys.set_file_mode(fd, OWNER_ONLY)? }
+    let data = k.serialize()
+    defer data.zeroize()
+    std.sys.Fs.write_all(fd, data)?
+}
+
+/// Reads until `next` answers 0, wiping every buffer it outgrows.
+pub fn read_secret(next: (mut std.bytes.Bytes) -> u64 fails E) -> std.bytes.Bytes fails E {
+    let data = std.bytes.Bytes.with_capacity(8192)
+    while true {
+        if data.cap() - data.len() < 4096 {
+            let bigger = std.bytes.Bytes.with_capacity(data.cap() * 2)
+            bigger.push_bytes(data)
+            data.zeroize()
+            data = move bigger
+        }
+        if next(mut data)? == 0 || data.len() > MAX_KEY_FILE_LEN { break }
+    }
+    data
+}
+
+/// Key names end up in git config section names, so they are kept strict.
+pub fn name_problem(name: [u8]) -> Option<str> {
+    if name.len == 0 { return .Some("Key name may not be empty") }
+    if name.eq(b"default") { return .Some("`default' is not a legal key name") }
+    for c in name {
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
+        if !ok { return .Some("Key names may contain only A-Z, a-z, 0-9, '-', and '_'") }
+    }
+    if name.len > NAME_MAX_LEN { return .Some("Key name is too long") }
+    .None
+}
