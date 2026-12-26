@@ -1,8 +1,10 @@
-# git-crypt-blood
+# git-crypt-blood: a git-crypt alternative in Blood for transparent Git file encryption
 
-Part of the Mac on Blood project. A [Blood](https://github.com/anomalyco/blood) port of [git-crypt](https://github.com/AGWA/git-crypt) 0.8.0: chosen files are encrypted when committed and decrypted when checked out. It uses the same keys, encrypted files, `.git-crypt` directory and git attributes, so a repository made with either tool opens with the other.
+git-crypt-blood is a macOS port of [git-crypt](https://github.com/AGWA/git-crypt) 0.8.0 written in [Blood](https://github.com/anomalyco/blood), part of the Mac on Blood project, that transparently encrypts chosen Git files when committed and decrypts them when checked out. It uses the same keys, encrypted files, `.git-crypt` directory and git attributes as git-crypt 0.8.0, so a repository made with either tool opens with the other. **This program has had no security audit.** Blood is pre-alpha and its cryptography library is young, so use the original git-crypt for real secrets and keep a backup of your keys.
 
 **This program has had no security audit.** Blood is pre-alpha and its cryptography library is young. For real secrets use the original. Keep a backup of your keys.
+
+Part of [Mac on Blood](https://github.com/Angroys/mac-on-blood), a collection of open source tools and Python libraries rebuilt in Blood.
 
 ## Usage
 
@@ -66,3 +68,17 @@ Memory stays the same for larger files. AES and SHA-1 use the processor's own in
 ## Credit and license
 
 git-crypt was designed and written by Andrew Ayer and its contributors. This port is a derived work under GPL-3.0-or-later, see `LICENSE`. The option parser derives from a file under the MIT license, whose notice is kept in `options.blood`.
+
+## Questions
+
+### Can git-crypt-blood replace git-crypt for real secrets?
+
+No, do not use it for real secrets because this program has had no security audit, Blood is pre-alpha, and its cryptography library is young. It runs on macOS only, refuses files of 4 GiB or more, and has not been tested on Intel Macs, non-UTF-8 file names, or GPG keys with a passphrase or on a smartcard. Like git-crypt 0.8.0, it does not encrypt file names, sizes or commit messages, cannot revoke access for past versions, and does not implement rm-gpg-user, ls-gpg-users, refresh or status -z.
+
+### Are git-crypt-blood repositories compatible with the original git-crypt?
+
+Yes, it uses the same keys, encrypted files, .git-crypt directory and .gitattributes filters, so a repository created with either tool opens with the other. It uses macOS CommonCrypto for AES-256-CTR together with Blood's standard library for SHA-1, random numbers and constant-time comparison. Unlike git-crypt, a file that fails its integrity check outputs an error with no data written, and temporary files used for large inputs are encrypted with an in-memory key.
+
+### How fast is git-crypt-blood compared to git-crypt 0.8.0?
+
+In measurements by this project on an Apple M4 with output sent to /dev/null, encrypting 100 MB took 0.13 s and 13 MB peak memory versus 2.33 s and 21 MB for git-crypt 0.8.0. Decrypting 100 MB took 0.16 s and 3.5 MB versus 2.07 s and 21 MB, and memory stays the same for larger files. For 10 KB inputs, encrypting took 3.3 ms versus 6.4 ms and decrypting took 3.3 ms versus 5.2 ms.
